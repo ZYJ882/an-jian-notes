@@ -118,6 +118,8 @@ internal fun SettingsPage(
     appearanceMode: AppearanceMode,
     onOpenMotion: () -> Unit,
     motionLevel: MotionLevel,
+    keepScreenOnWhileReading: Boolean,
+    onKeepScreenOnWhileReadingChange: (Boolean) -> Unit,
     noteListSortByOpen: Boolean,
     onNoteListSortByOpenChange: (Boolean) -> Unit,
     onBackupClick: () -> Unit,
@@ -158,6 +160,18 @@ internal fun SettingsPage(
                         subtitle = "最近打开的笔记排在列表最前；关闭时按最近修改排序",
                         checked = noteListSortByOpen,
                         onCheckedChange = onNoteListSortByOpenChange
+                    )
+                )
+            )
+            SettingsToggleGroup(
+                title = "阅读",
+                items = listOf(
+                    SettingsToggleEntry(
+                        symbol = "☼",
+                        title = "阅读时保持屏幕常亮",
+                        subtitle = "打开笔记阅读页面时不受系统自动息屏控制",
+                        checked = keepScreenOnWhileReading,
+                        onCheckedChange = onKeepScreenOnWhileReadingChange
                     )
                 )
             )

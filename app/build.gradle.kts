@@ -5,6 +5,19 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+// 正式签名只从外部环境读取，禁止把密钥、密码或 signing.properties 提交进源码。
+// 构建时提供：AN_JIAN_KEYSTORE、AN_JIAN_KEY_ALIAS、AN_JIAN_STORE_PASSWORD、AN_JIAN_KEY_PASSWORD。
+val formalKeystorePath = System.getenv("AN_JIAN_KEYSTORE")
+val formalKeyAlias = System.getenv("AN_JIAN_KEY_ALIAS")
+val formalStorePassword = System.getenv("AN_JIAN_STORE_PASSWORD")
+val formalKeyPassword = System.getenv("AN_JIAN_KEY_PASSWORD")
+val hasFormalSigning = listOf(
+    formalKeystorePath,
+    formalKeyAlias,
+    formalStorePassword,
+    formalKeyPassword
+).all { !it.isNullOrBlank() } && file(formalKeystorePath!!).isFile
+
 android {
     namespace = "com.example.anjiannotes"
     compileSdk = 35
@@ -13,16 +26,32 @@ android {
         applicationId = "com.example.anjiannotes"
         minSdk = 26
         targetSdk = 35
-        versionCode = 135
-        versionName = "2.18.2"
+        versionCode = 136
+        versionName = "2.19.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
     }
 
+    signingConfigs {
+        if (hasFormalSigning) {
+            create("formal") {
+                storeFile = file(formalKeystorePath!!)
+                storeType = "JKS"
+                storePassword = formalStorePassword
+                keyAlias = formalKeyAlias
+                keyPassword = formalKeyPassword
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasFormalSigning) signingConfig = signingConfigs.getByName("formal")
+        }
         release {
             isMinifyEnabled = false
+            if (hasFormalSigning) signingConfig = signingConfigs.getByName("formal")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

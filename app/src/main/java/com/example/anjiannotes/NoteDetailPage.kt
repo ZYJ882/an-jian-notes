@@ -1,5 +1,6 @@
 package com.example.anjiannotes
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -18,6 +19,7 @@ import android.widget.EditText
 import android.widget.OverScroller
 import android.widget.Toast
 import android.view.View
+import android.view.WindowManager
 import android.net.Uri
 import android.util.Log
 import androidx.core.content.res.ResourcesCompat
@@ -132,6 +134,7 @@ internal fun NoteDetailPage(
     initialPinned: Boolean,
     folders: List<FolderEntity>,
     positionStore: NotePositionStore,
+    keepScreenOnWhileReading: Boolean,
     // 编辑器协程作用域由宿主（NotesApp）提供：双栏 pane 切换选中时详情组合会销毁，
     // 提升后的作用域保证防抖窗内的最后编辑仍能落盘。单栏整页导航下由默认值创建，
     // 语义与旧版一致（离开组合即取消）。
@@ -217,6 +220,29 @@ internal fun NoteDetailPage(
     val characterCount = title.length + content.length
     val detailScrollState = rememberScrollState()
     var pendingScrollRestore by remember(noteId, seed) { mutableStateOf<Int?>(null) }
+
+    val activity = context as? Activity
+    DisposableEffect(activity, detailMode, keepScreenOnWhileReading) {
+        val window = activity?.window
+        if (window == null) {
+            onDispose { }
+        } else {
+            val wasKeepScreenOn = window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0
+            val shouldKeepScreenOn = keepScreenOnWhileReading && detailMode == DetailMode.PREVIEW
+            if (shouldKeepScreenOn) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            } else {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+            onDispose {
+                if (wasKeepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+        }
+    }
     // 预览页正文搜索状态：开关、关键字、当前命中序号（全局）与命中总数。
     // 搜索状态仅属于当前详情页实例；使用无键 remember，避免大型详情函数的 FIR 数据流图膨胀。
     var searchVisible by remember { mutableStateOf(false) }

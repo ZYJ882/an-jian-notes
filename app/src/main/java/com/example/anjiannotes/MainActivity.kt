@@ -87,6 +87,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val appearanceMode by app.appearancePreferences.mode.collectAsStateWithLifecycle()
             val motionLevel by app.motionPreferences.level.collectAsStateWithLifecycle()
+            val keepScreenOnWhileReading by app.readingPreferences.keepScreenOn.collectAsStateWithLifecycle()
             val noteFont by app.fontPreferences.font.collectAsStateWithLifecycle()
             val customFontPath by app.fontPreferences.customPath.collectAsStateWithLifecycle()
             var factory by remember { mutableStateOf<NotesViewModelFactory?>(null) }
@@ -120,11 +121,13 @@ class MainActivity : ComponentActivity() {
                             viewModel = notesViewModel,
                             appearanceMode = appearanceMode,
                             motionLevel = motionLevel,
+                            keepScreenOnWhileReading = keepScreenOnWhileReading,
                             noteFont = noteFont,
                             customFontPath = customFontPath,
                             externalFileUri = intent.data,
                             onAppearanceChange = app.appearancePreferences::setMode,
                             onMotionLevelChange = app.motionPreferences::setLevel,
+                            onKeepScreenOnWhileReadingChange = app.readingPreferences::setKeepScreenOn,
                             onFontChange = app.fontPreferences::setFont,
                             onCustomFontPath = app.fontPreferences::setCustomPath
                         )
@@ -239,11 +242,13 @@ private fun NotesApp(
     viewModel: NotesViewModel,
     appearanceMode: AppearanceMode,
     motionLevel: MotionLevel,
+    keepScreenOnWhileReading: Boolean,
     noteFont: NoteFont,
     customFontPath: String?,
     externalFileUri: Uri?,
     onAppearanceChange: (AppearanceMode) -> Unit,
     onMotionLevelChange: (MotionLevel) -> Unit,
+    onKeepScreenOnWhileReadingChange: (Boolean) -> Unit,
     onFontChange: (NoteFont) -> Unit,
     onCustomFontPath: (String) -> Unit
 ) {
@@ -729,6 +734,7 @@ private fun NotesApp(
                             initialPinned = detail.initialPinned,
                             folders = folders.filterNot { it.id == STARRED_FOLDER_ID },
                             positionStore = notePositionStore,
+                            keepScreenOnWhileReading = keepScreenOnWhileReading,
                             editorScope = appEditorScope,
                             leaveRequest = detailLeaveRequest,
                             onBack = { returnedFolderId, returnedNoteId ->
@@ -759,6 +765,8 @@ private fun NotesApp(
             appearanceMode = appearanceMode,
             onOpenMotion = { page = AppPage.Motion },
             motionLevel = motionLevel,
+            keepScreenOnWhileReading = keepScreenOnWhileReading,
+            onKeepScreenOnWhileReadingChange = onKeepScreenOnWhileReadingChange,
             noteListSortByOpen = noteListSortByOpen,
             onNoteListSortByOpenChange = viewModel::setNoteListSortByRecentOpen,
             onBackupClick = { showBackupMenu = true },
@@ -787,6 +795,7 @@ private fun NotesApp(
             initialPinned = currentPage.initialPinned,
             folders = folders.filterNot { it.id == STARRED_FOLDER_ID },
             positionStore = notePositionStore,
+            keepScreenOnWhileReading = keepScreenOnWhileReading,
             editorScope = appEditorScope,
             leaveRequest = detailLeaveRequest,
             onBack = { returnedFolderId, returnedNoteId ->

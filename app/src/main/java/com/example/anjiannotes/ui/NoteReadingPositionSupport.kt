@@ -2,6 +2,7 @@ package com.example.anjiannotes.ui
 
 import androidx.compose.foundation.ScrollState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,6 +48,17 @@ fun RememberNoteReadingPosition(
             .debounce(450)
             .collect { (preview, scrollPx) ->
                 if (preview) positionStore.saveReadingScroll(noteId, scrollPx)
+        }
+    }
+
+    // 用户可能在停止滚动后的 450ms 防抖窗口内直接返回；此时 LaunchedEffect
+    // 会随详情页销毁，最后一次位置来不及写入。离开预览组合时立即补写当前值，
+    // 保证“滑到哪里、返回后再进来就回到哪里”。
+    DisposableEffect(noteId, isPreview, positionStore) {
+        onDispose {
+            if (noteId > 0L && isPreview) {
+                positionStore.saveReadingScroll(noteId, scrollState.value)
             }
+        }
     }
 }
