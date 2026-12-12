@@ -120,6 +120,8 @@ internal fun SettingsPage(
     motionLevel: MotionLevel,
     keepScreenOnWhileReading: Boolean,
     onKeepScreenOnWhileReadingChange: (Boolean) -> Unit,
+    keepListPosition: Boolean,
+    onKeepListPositionChange: (Boolean) -> Unit,
     noteListSortByOpen: Boolean,
     onNoteListSortByOpenChange: (Boolean) -> Unit,
     onBackupClick: () -> Unit,
@@ -172,6 +174,18 @@ internal fun SettingsPage(
                         subtitle = "打开笔记阅读页面时不受系统自动息屏控制",
                         checked = keepScreenOnWhileReading,
                         onCheckedChange = onKeepScreenOnWhileReadingChange
+                    )
+                )
+            )
+            SettingsToggleGroup(
+                title = "列表",
+                items = listOf(
+                    SettingsToggleEntry(
+                        symbol = "↕",
+                        title = "返回列表时保留上次位置",
+                        subtitle = "从笔记页面返回后恢复之前的滚动位置",
+                        checked = keepListPosition,
+                        onCheckedChange = onKeepListPositionChange
                     )
                 )
             )

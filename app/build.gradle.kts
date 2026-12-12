@@ -7,10 +7,14 @@ plugins {
 
 // 正式签名只从外部环境读取，禁止把密钥、密码或 signing.properties 提交进源码。
 // 构建时提供：AN_JIAN_KEYSTORE、AN_JIAN_KEY_ALIAS、AN_JIAN_STORE_PASSWORD、AN_JIAN_KEY_PASSWORD。
-val formalKeystorePath = System.getenv("AN_JIAN_KEYSTORE")
-val formalKeyAlias = System.getenv("AN_JIAN_KEY_ALIAS")
-val formalStorePassword = System.getenv("AN_JIAN_STORE_PASSWORD")
-val formalKeyPassword = System.getenv("AN_JIAN_KEY_PASSWORD")
+fun externalSetting(name: String): String? =
+    System.getenv(name)?.takeIf { it.isNotBlank() }
+        ?: (project.findProperty(name) as String?)?.takeIf { it.isNotBlank() }
+
+val formalKeystorePath = externalSetting("AN_JIAN_KEYSTORE")
+val formalKeyAlias = externalSetting("AN_JIAN_KEY_ALIAS")
+val formalStorePassword = externalSetting("AN_JIAN_STORE_PASSWORD")
+val formalKeyPassword = externalSetting("AN_JIAN_KEY_PASSWORD")
 val hasFormalSigning = listOf(
     formalKeystorePath,
     formalKeyAlias,
@@ -26,8 +30,8 @@ android {
         applicationId = "com.example.anjiannotes"
         minSdk = 26
         targetSdk = 35
-        versionCode = 136
-        versionName = "2.19.0"
+        versionCode = 137
+        versionName = "2.20.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

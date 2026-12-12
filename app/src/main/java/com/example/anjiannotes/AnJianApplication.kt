@@ -5,6 +5,7 @@ import androidx.room.Room
 import com.example.anjiannotes.data.AppSortingPreferences
 import com.example.anjiannotes.data.FolderSelectionPreferences
 import com.example.anjiannotes.data.NotePositionStore
+import com.example.anjiannotes.data.NoteListPositionStore
 import com.example.anjiannotes.data.NotesDatabase
 import com.example.anjiannotes.data.WebDavBackupClient
 import com.example.anjiannotes.data.WebDavConfigStore
@@ -25,6 +26,7 @@ class AnJianApplication : Application() {
     val folderSelectionPreferences: FolderSelectionPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { FolderSelectionPreferences(this) }
     val appSortingPreferences: AppSortingPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { AppSortingPreferences(this) }
     val notePositionStore: NotePositionStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { NotePositionStore(this) }
+    val noteListPositionStore: NoteListPositionStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { NoteListPositionStore(this) }
     val webDavConfigStore: WebDavConfigStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { WebDavConfigStore(this) }
     val webDavBackupClient: WebDavBackupClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { WebDavBackupClient(this) }
 
@@ -58,6 +60,7 @@ class AnJianApplication : Application() {
                 appSortingPreferences.loadNoteListByRecentOpen()
                 webDavConfigStore.load()
                 notePositionStore.warmUp()
+                noteListPositionStore.warmUp()
             }
         }
     }

@@ -51,8 +51,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +73,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.anjiannotes.data.FolderEntity
 import com.example.anjiannotes.data.NoteEntity
+import com.example.anjiannotes.data.NoteListPositionStore
 import com.example.anjiannotes.data.findSearchMatch
 import com.example.anjiannotes.data.parseSearchTerms
 import com.example.anjiannotes.data.STARRED_FOLDER_ID
@@ -85,9 +88,14 @@ import com.example.anjiannotes.ui.scrollbarThumbGeometry
 import com.example.anjiannotes.ui.theme.motionSpec
 import java.util.Date
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.FlowPreview
 
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
 internal fun NotesListPage(
     notes: List<NoteEntity>,
@@ -113,6 +121,8 @@ internal fun NotesListPage(
     onBatchDelete: (Set<Long>) -> Unit,
     onBatchStar: (Set<Long>) -> Unit,
     onBatchTopPin: (Set<Long>, Boolean) -> Unit,
+    rememberListPosition: Boolean = true,
+    listPositionStore: NoteListPositionStore? = null,
     // Expanded 双栏：列表占左 pane（宽度由 listPaneWidth 按窗口尺寸类给出），
     // detailPane 为右侧详情槽；单选栏下三者保持默认值，布局与旧版完全一致。
     twoPane: Boolean = false,
@@ -126,6 +136,37 @@ internal fun NotesListPage(
     val searchTerms = remember(query) { parseSearchTerms(query) }
     val activeFolderName = if (globalSearch) "全局搜索" else folders.firstOrNull { it.id == activeFolderId }?.name ?: "全部笔记"
     val noteListState = rememberLazyListState()
+    val listPositionKey = remember(activeFolderId, globalSearch, showSearch) {
+        if (globalSearch || showSearch) "global-search" else "folder-$activeFolderId"
+    }
+    LaunchedEffect(listPositionKey, rememberListPosition, notes.size, listPositionStore) {
+        if (!rememberListPosition || listPositionStore == null || notes.isEmpty()) return@LaunchedEffect
+        val saved = listPositionStore.load(listPositionKey)
+        withTimeoutOrNull(1200L) {
+            snapshotFlow { noteListState.layoutInfo.totalItemsCount }.first { it > 0 }
+        }
+        val itemCount = noteListState.layoutInfo.totalItemsCount
+        if (itemCount > 0) {
+            noteListState.scrollToItem(
+                saved.firstVisibleItemIndex.coerceAtMost(itemCount - 1),
+                saved.firstVisibleItemScrollOffset
+            )
+        }
+    }
+    LaunchedEffect(listPositionKey, rememberListPosition, listPositionStore) {
+        if (!rememberListPosition || listPositionStore == null) return@LaunchedEffect
+        snapshotFlow { noteListState.firstVisibleItemIndex to noteListState.firstVisibleItemScrollOffset }
+            .distinctUntilChanged()
+            .debounce(300L)
+            .collect { (index, offset) -> listPositionStore.save(listPositionKey, index, offset) }
+    }
+    DisposableEffect(listPositionKey, rememberListPosition, listPositionStore) {
+        onDispose {
+            if (rememberListPosition && listPositionStore != null) {
+                listPositionStore.save(listPositionKey, noteListState.firstVisibleItemIndex, noteListState.firstVisibleItemScrollOffset)
+            }
+        }
+    }
     // 当前动效档位（最低档 = 最快）：列表项位置弹簧与过渡时长均由此统一给出。
     val motion = motionSpec()
     var selectedNoteIds by remember { mutableStateOf<Set<Long>>(emptySet()) }

@@ -88,6 +88,7 @@ class MainActivity : ComponentActivity() {
             val appearanceMode by app.appearancePreferences.mode.collectAsStateWithLifecycle()
             val motionLevel by app.motionPreferences.level.collectAsStateWithLifecycle()
             val keepScreenOnWhileReading by app.readingPreferences.keepScreenOn.collectAsStateWithLifecycle()
+            val keepListPosition by app.readingPreferences.keepListPosition.collectAsStateWithLifecycle()
             val noteFont by app.fontPreferences.font.collectAsStateWithLifecycle()
             val customFontPath by app.fontPreferences.customPath.collectAsStateWithLifecycle()
             var factory by remember { mutableStateOf<NotesViewModelFactory?>(null) }
@@ -122,12 +123,14 @@ class MainActivity : ComponentActivity() {
                             appearanceMode = appearanceMode,
                             motionLevel = motionLevel,
                             keepScreenOnWhileReading = keepScreenOnWhileReading,
+                            keepListPosition = keepListPosition,
                             noteFont = noteFont,
                             customFontPath = customFontPath,
                             externalFileUri = intent.data,
                             onAppearanceChange = app.appearancePreferences::setMode,
                             onMotionLevelChange = app.motionPreferences::setLevel,
                             onKeepScreenOnWhileReadingChange = app.readingPreferences::setKeepScreenOn,
+                            onKeepListPositionChange = app.readingPreferences::setKeepListPosition,
                             onFontChange = app.fontPreferences::setFont,
                             onCustomFontPath = app.fontPreferences::setCustomPath
                         )
@@ -243,12 +246,14 @@ private fun NotesApp(
     appearanceMode: AppearanceMode,
     motionLevel: MotionLevel,
     keepScreenOnWhileReading: Boolean,
+    keepListPosition: Boolean,
     noteFont: NoteFont,
     customFontPath: String?,
     externalFileUri: Uri?,
     onAppearanceChange: (AppearanceMode) -> Unit,
     onMotionLevelChange: (MotionLevel) -> Unit,
     onKeepScreenOnWhileReadingChange: (Boolean) -> Unit,
+    onKeepListPositionChange: (Boolean) -> Unit,
     onFontChange: (NoteFont) -> Unit,
     onCustomFontPath: (String) -> Unit
 ) {
@@ -708,6 +713,8 @@ private fun NotesApp(
                     feedbackMessage = if (topPinned) "已置顶 $changedCount 条笔记" else "已取消置顶 $changedCount 条笔记"
                 }
             },
+            rememberListPosition = keepListPosition,
+            listPositionStore = (context.applicationContext as AnJianApplication).noteListPositionStore,
             twoPane = twoPane,
             paneSelectedNoteId = selectedDetail?.note?.id,
             detailPane = if (twoPane) {
@@ -767,6 +774,8 @@ private fun NotesApp(
             motionLevel = motionLevel,
             keepScreenOnWhileReading = keepScreenOnWhileReading,
             onKeepScreenOnWhileReadingChange = onKeepScreenOnWhileReadingChange,
+            keepListPosition = keepListPosition,
+            onKeepListPositionChange = onKeepListPositionChange,
             noteListSortByOpen = noteListSortByOpen,
             onNoteListSortByOpenChange = viewModel::setNoteListSortByRecentOpen,
             onBackupClick = { showBackupMenu = true },
