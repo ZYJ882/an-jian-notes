@@ -73,6 +73,13 @@ class MarkdownTest {
     }
 
     @Test
+    fun inlineParser_rendersCommonOfflineMathSyntax() {
+        assertEquals("sin(α + 2kπ) = sin α", markdownInlineDisplayText("""$\sin(\alpha + 2k\pi)=\sin\alpha$"""))
+        assertEquals("tan(-α)=-tan α", markdownInlineDisplayText("""$\tan(-\alpha)=-\tan\alpha$"""))
+        assertEquals("k∈ℤ", markdownInlineDisplayText("""$k\in\mathbb{Z}$"""))
+    }
+
+    @Test
     fun linkHitTesting_onlyOpensWhenTheTappedDisplayCharacterIsALink() {
         val markdown = "请访问 [帮助页面](https://example.com/help) 后继续"
         assertEquals("https://example.com/help", markdownInlineLinkAt(markdown, 4))

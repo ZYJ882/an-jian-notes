@@ -1283,6 +1283,28 @@ private fun parseMarkdownInline(source: SourceText, linkColor: Color): InlineCon
                 cursor = url.range.last + 1
                 continue
             }
+            val mathDelimiter = if (value[cursor] == '$') {
+                if (cursor + 1 < endExclusive && value[cursor + 1] == '$') "$$" else "$"
+            } else null
+            val mathClosing = mathDelimiter?.let {
+                findClosingMathDelimiter(value, it, cursor + it.length, endExclusive)
+            }
+            if (mathDelimiter != null && mathClosing != null) {
+                val mathStart = cursor + mathDelimiter.length
+                val mathText = latexToDisplayText(value.substring(mathStart, mathClosing))
+                builder.pushStyle(
+                    SpanStyle(
+                        fontFamily = FontFamily.Serif,
+                        fontStyle = FontStyle.Italic,
+                        fontSize = 1.02f.em
+                    )
+                )
+                builder.append(mathText)
+                builder.pop()
+                repeat(mathText.length) { sourceOffsets += source.sourceOffsetAt(mathStart) }
+                cursor = mathClosing + mathDelimiter.length
+                continue
+            }
             val marker = inlineMarkerAt(value, cursor, endExclusive)
             val closing = marker?.let { findClosingMarker(value, it, cursor + it.length, endExclusive) }
             if (marker != null && closing != null) {
@@ -1387,6 +1409,88 @@ private fun addCodeChipRect(
         right = right + paddingXPx,
         bottom = bottom + paddingYPx
     )
+}
+
+/** 查找数学公式闭合符，避免把普通金额文本误当作公式。 */
+private fun findClosingMathDelimiter(value: String, delimiter: String, start: Int, endExclusive: Int): Int? {
+    var searchFrom = start
+    while (searchFrom < endExclusive) {
+        val closing = value.indexOf(delimiter, searchFrom)
+        if (closing < 0 || closing >= endExclusive) return null
+        if (closing > start && value[closing - 1] != '\\') return closing
+        searchFrom = closing + delimiter.length
+    }
+    return null
+}
+
+/** 离线数学公式降级渲染，不依赖网络字体或 WebView。 */
+private fun latexToDisplayText(source: String): String {
+    var value = source.trim()
+    mapOf("N" to "ℕ", "Z" to "ℤ", "Q" to "ℚ", "R" to "ℝ", "C" to "ℂ").forEach { (letter, symbol) ->
+        value = value.replace("\\mathbb{$letter}", symbol)
+    }
+    value = value
+        .replace("\\left", "")
+        .replace("\\right", "")
+        .replace("\\qquad", "    ")
+        .replace("\\quad", "  ")
+        .replace("\\,", " ")
+        .replace("\\;", " ")
+        .replace("\\!", "")
+        .replace("\\cdot", "·")
+        .replace("\\times", "×")
+        .replace("\\pm", "±")
+        .replace("\\leq", "≤")
+        .replace("\\geq", "≥")
+        .replace("\\neq", "≠")
+        .replace("\\infty", "∞")
+        .replace("\\notin", "∉")
+        .replace("\\in", "∈")
+        .replace("\\rightarrow", "→")
+        .replace("\\to", "→")
+        .replace("\\alpha", "α")
+        .replace("\\beta", "β")
+        .replace("\\gamma", "γ")
+        .replace("\\delta", "δ")
+        .replace("\\theta", "θ")
+        .replace("\\lambda", "λ")
+        .replace("\\mu", "μ")
+        .replace("\\pi", "π")
+        .replace("\\sigma", "σ")
+        .replace("\\phi", "φ")
+        .replace("\\omega", "ω")
+        .replace("\\sin", "sin")
+        .replace("\\cos", "cos")
+        .replace("\\tan", "tan")
+        .replace("\\log", "log")
+        .replace("\\ln", "ln")
+        .replace("\\exp", "exp")
+    value = Regex("\\\\frac\\{([^{}]+)\\}\\{([^{}]+)\\}").replace(value) { match ->
+        "(${match.groupValues[1]})/(${match.groupValues[2]})"
+    }
+    value = Regex("\\^\\{([^{}]+)\\}").replace(value) { match ->
+        match.groupValues[1].map(::toSuperscript).joinToString("")
+    }
+    value = Regex("_\\{([^{}]+)\\}").replace(value) { match ->
+        match.groupValues[1].map(::toSubscript).joinToString("")
+    }
+    value = Regex("\\^([0-9])").replace(value) { toSuperscript(it.groupValues[1][0]) }
+    value = Regex("_([0-9])").replace(value) { toSubscript(it.groupValues[1][0]) }
+    return value.replace(Regex("\\s+"), " ").trim()
+}
+
+private fun toSuperscript(character: Char): Char = when (character) {
+    '0' -> '⁰'; '1' -> '¹'; '2' -> '²'; '3' -> '³'; '4' -> '⁴'
+    '5' -> '⁵'; '6' -> '⁶'; '7' -> '⁷'; '8' -> '⁸'; '9' -> '⁹'
+    '+' -> '⁺'; '-' -> '⁻'; '=' -> '⁼'; '(' -> '⁽'; ')' -> '⁾'
+    else -> character
+}
+
+private fun toSubscript(character: Char): Char = when (character) {
+    '0' -> '₀'; '1' -> '₁'; '2' -> '₂'; '3' -> '₃'; '4' -> '₄'
+    '5' -> '₅'; '6' -> '₆'; '7' -> '₇'; '8' -> '₈'; '9' -> '₉'
+    '+' -> '₊'; '-' -> '₋'; '=' -> '₌'; '(' -> '₍'; ')' -> '₎'
+    else -> character
 }
 
 private fun inlineMarkerAt(value: String, cursor: Int, endExclusive: Int): String? {
