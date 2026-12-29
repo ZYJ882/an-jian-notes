@@ -1474,8 +1474,8 @@ private fun latexToDisplayText(source: String): String {
     value = Regex("_\\{([^{}]+)\\}").replace(value) { match ->
         match.groupValues[1].map(::toSubscript).joinToString("")
     }
-    value = Regex("\\^([0-9])").replace(value) { toSuperscript(it.groupValues[1][0]) }
-    value = Regex("_([0-9])").replace(value) { toSubscript(it.groupValues[1][0]) }
+    value = Regex("\\^([0-9])").replace(value) { toSuperscript(it.groupValues[1][0]).toString() }
+    value = Regex("_([0-9])").replace(value) { toSubscript(it.groupValues[1][0]).toString() }
     return value.replace(Regex("\\s+"), " ").trim()
 }
 
