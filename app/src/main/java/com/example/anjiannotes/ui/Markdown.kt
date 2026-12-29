@@ -1525,6 +1525,22 @@ internal fun markdownInlineDisplayText(markdown: String): String {
     return parseMarkdownInline(source, Color.Black).text.text
 }
 
+/** 纯文本笔记中若包含 LaTeX 数学区间，预览时也应使用 Markdown 渲染器。 */
+internal fun containsMathFormula(text: String): Boolean {
+    var searchFrom = 0
+    while (searchFrom < text.length) {
+        val start = text.indexOf('$', searchFrom)
+        if (start < 0) return false
+        val delimiter = if (start + 1 < text.length && text[start + 1] == '$') "$$" else "$"
+        val end = text.indexOf(delimiter, start + delimiter.length)
+        if (end > start + delimiter.length && text.substring(start + delimiter.length, end).contains('\\')) {
+            return true
+        }
+        searchFrom = if (end >= 0) end + delimiter.length else text.length
+    }
+    return false
+}
+
 /** 详情页正文搜索：单个文本段上的命中信息。 */
 internal data class SegmentSearch(
     /** 该文本段内所有命中区间（展示文本偏移，互不重叠）。 */

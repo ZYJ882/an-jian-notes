@@ -102,6 +102,7 @@ import com.example.anjiannotes.ui.contentMaxWidth
 import com.example.anjiannotes.ui.contentWidthCap
 import com.example.anjiannotes.ui.EditorSeed
 import com.example.anjiannotes.ui.MarkdownPreview
+import com.example.anjiannotes.ui.containsMathFormula
 import com.example.anjiannotes.ui.LocalMarkdownFontFamily
 import com.example.anjiannotes.ui.MarkdownSyntaxHint
 import com.example.anjiannotes.ui.NoteFormatMode
@@ -216,6 +217,7 @@ internal fun NoteDetailPage(
     var nativeEditorScrollVersion by remember(noteId, seed) { mutableStateOf(0) }
     val keyboard = LocalSoftwareKeyboardController.current
     val markdownActive = formatMode.resolvesToMarkdown(content)
+    val previewUsesMarkdown = markdownActive || containsMathFormula(content)
     val folderName = folders.firstOrNull { it.id == selectedFolderId }?.name ?: "默认收藏夹"
     val characterCount = title.length + content.length
     val detailScrollState = rememberScrollState()
@@ -787,7 +789,7 @@ internal fun NoteDetailPage(
                         markEdited(contentOverride = value.text)
                     }
                 )
-            } else if (markdownActive) {
+            } else if (previewUsesMarkdown) {
                 // 阅读内容直接融入页面背景，避免出现像浮在页面上的纯白方块。
                 MarkdownPreview(
                     content,

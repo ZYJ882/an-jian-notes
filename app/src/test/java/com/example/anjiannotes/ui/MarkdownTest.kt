@@ -74,9 +74,15 @@ class MarkdownTest {
 
     @Test
     fun inlineParser_rendersCommonOfflineMathSyntax() {
-        assertEquals("sin(α + 2kπ) = sin α", markdownInlineDisplayText("""$\sin(\alpha + 2k\pi)=\sin\alpha$"""))
-        assertEquals("tan(-α)=-tan α", markdownInlineDisplayText("""$\tan(-\alpha)=-\tan\alpha$"""))
-        assertEquals("k∈ℤ", markdownInlineDisplayText("""$k\in\mathbb{Z}$"""))
+        assertEquals("sin(α + 2kπ) = sin α", markdownInlineDisplayText("\u0024\\sin(\\alpha + 2k\\pi)=\\sin\\alpha\u0024"))
+        assertEquals("tan(-α)=-tan α", markdownInlineDisplayText("\u0024\\tan(-\\alpha)=-\\tan\\alpha\u0024"))
+        assertEquals("k∈ℤ", markdownInlineDisplayText("\u0024k\\in\\mathbb{Z}\u0024"))
+    }
+
+    @Test
+    fun plainTextWithLatexFormula_isDetectedForMarkdownPreview() {
+        assertTrue(containsMathFormula("普通文字\n\u0024\\sin(\\alpha)\u0024"))
+        assertTrue(!containsMathFormula("普通文字，没有公式"))
     }
 
     @Test
