@@ -1476,7 +1476,11 @@ private fun latexToDisplayText(source: String): String {
     }
     value = Regex("\\^([0-9])").replace(value) { toSuperscript(it.groupValues[1][0]).toString() }
     value = Regex("_([0-9])").replace(value) { toSubscript(it.groupValues[1][0]).toString() }
-    return value.replace(Regex("\\s+"), " ").trim()
+    return Regex("(sin|cos|tan|log|ln|exp)(?=[α-ωΑ-Ωℤℕℚℝℂ])").replace(value) { match ->
+        "${match.groupValues[1]} "
+    }
+        .replace(Regex("\\s+"), " ")
+        .trim()
 }
 
 private fun toSuperscript(character: Char): Char = when (character) {
@@ -1718,13 +1722,10 @@ fun markdownToListPreview(markdown: String): String = buildListPreview(markdown)
         // 表格分隔行（|---|---|、|:--:|--:|）只是语法标记，摘要里整行剔除。
         ""
     } else {
-        markdownTableLineToPreview(line)
+        markdownInlineDisplayText(
+            markdownTableLineToPreview(line)
             .replace(ListPreviewLinePrefixPattern, "")
-            .replace(MarkdownLinkPattern, "${'$'}1")
-            .replace(ListPreviewStrongPattern, "${'$'}1")
-            .replace(ListPreviewStrikePattern, "${'$'}1")
-            .replace(ListPreviewCodePattern, "${'$'}1")
-            .replace(ListPreviewEmphasisPattern, "${'$'}1")
+        )
     }
 }
 

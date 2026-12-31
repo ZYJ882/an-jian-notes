@@ -45,6 +45,7 @@ import com.example.anjiannotes.ui.EditorSeed
 import com.example.anjiannotes.ui.ImportReadResult
 import com.example.anjiannotes.ui.LocalMarkdownFontFamily
 import com.example.anjiannotes.ui.NoteFormatMode
+import com.example.anjiannotes.ui.looksLikeMarkdown
 import com.example.anjiannotes.ui.markdownToListPreview
 import com.example.anjiannotes.ui.plainTextToListPreview
 import com.example.anjiannotes.ui.readTextImport
@@ -180,6 +181,10 @@ internal data class NoteListPreviewKey(
     val isMarkdown: Boolean
 )
 
+/** 列表与详情按正文特征运行时识别，不修改数据库里的原始格式标记。 */
+internal fun noteUsesMarkdownPreview(note: NoteEntity): Boolean =
+    note.isMarkdown || looksLikeMarkdown(note.content)
+
 /**
  * 列表项离开并重新进入可视区时，Compose 可能需要重新组合该项。
  * 缓存已生成的轻量摘要，避免再次执行多轮 Markdown 正则替换。
@@ -192,11 +197,11 @@ internal object NoteListPreviewCache {
     }
 
     fun get(note: NoteEntity): String {
-        val key = NoteListPreviewKey(note.id, note.updatedAt, note.isMarkdown)
+        val key = NoteListPreviewKey(note.id, note.updatedAt, noteUsesMarkdownPreview(note))
         return values[key] ?: createPreview(note).also { values[key] = it }
     }
 
-    private fun createPreview(note: NoteEntity): String = if (note.isMarkdown) {
+    private fun createPreview(note: NoteEntity): String = if (noteUsesMarkdownPreview(note)) {
         markdownToListPreview(note.content)
     } else {
         plainTextToListPreview(note.content)

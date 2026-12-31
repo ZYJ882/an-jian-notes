@@ -73,6 +73,10 @@ fun looksLikeMarkdown(content: String): Boolean {
     val lines = sample.lineSequence().toList()
     val patterns = MarkdownDetectionPatterns
 
+    // 数学公式是 Markdown 预览支持的明确内容，即使笔记原来被保存为纯文本，
+    // 也不能让 `$`、反斜杠和命令名直接出现在卡片和详情页中。
+    if (containsMathFormula(sample)) return true
+
     var score = 0
 
     // 块级语法清晰明确：任意一项即可超过判定阈值。

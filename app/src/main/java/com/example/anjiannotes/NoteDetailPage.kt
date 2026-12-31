@@ -102,10 +102,10 @@ import com.example.anjiannotes.ui.contentMaxWidth
 import com.example.anjiannotes.ui.contentWidthCap
 import com.example.anjiannotes.ui.EditorSeed
 import com.example.anjiannotes.ui.MarkdownPreview
-import com.example.anjiannotes.ui.containsMathFormula
 import com.example.anjiannotes.ui.LocalMarkdownFontFamily
 import com.example.anjiannotes.ui.MarkdownSyntaxHint
 import com.example.anjiannotes.ui.NoteFormatMode
+import com.example.anjiannotes.ui.looksLikeMarkdown
 import com.example.anjiannotes.ui.RememberNoteReadingPosition
 import com.example.anjiannotes.ui.extractLinkAt
 import com.example.anjiannotes.ui.findSearchMatchRanges
@@ -217,7 +217,7 @@ internal fun NoteDetailPage(
     var nativeEditorScrollVersion by remember(noteId, seed) { mutableStateOf(0) }
     val keyboard = LocalSoftwareKeyboardController.current
     val markdownActive = formatMode.resolvesToMarkdown(content)
-    val previewUsesMarkdown = markdownActive || containsMathFormula(content)
+    val previewUsesMarkdown = markdownActive || looksLikeMarkdown(content)
     val folderName = folders.firstOrNull { it.id == selectedFolderId }?.name ?: "默认收藏夹"
     val characterCount = title.length + content.length
     val detailScrollState = rememberScrollState()

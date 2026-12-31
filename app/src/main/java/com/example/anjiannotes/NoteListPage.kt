@@ -83,6 +83,7 @@ import com.example.anjiannotes.ui.contentMaxWidth
 import com.example.anjiannotes.ui.contentWidthCap
 import com.example.anjiannotes.ui.drawerMaxWidth
 import com.example.anjiannotes.ui.listPaneWidth
+import com.example.anjiannotes.ui.looksLikeMarkdown
 import com.example.anjiannotes.ui.drawScrollbarThumb
 import com.example.anjiannotes.ui.scrollbarThumbGeometry
 import com.example.anjiannotes.ui.theme.motionSpec
@@ -689,7 +690,7 @@ internal fun NoteCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                     modifier = Modifier.weight(1f)
                 )
-                if (note.isMarkdown) {
+                if (note.isMarkdown || looksLikeMarkdown(note.content)) {
                     Text("MD", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.66f), modifier = Modifier.padding(end = 12.dp))
                 }
                 if (selectionMode) {
