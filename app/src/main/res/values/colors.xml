@@ -2,4 +2,6 @@
 <resources>
     <!-- 启动窗口背景与 Compose 首帧背景同色（浅色主题的 background），消除冷启动白闪。 -->
     <color name="window_background">#F6F3F1</color>
+    <!-- 为夜间资源提供默认回退，避免 release lint 在非夜间配置下报缺失资源。 -->
+    <color name="window_background_dark">#1A181B</color>
 </resources>
