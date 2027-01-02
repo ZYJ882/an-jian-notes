@@ -2,6 +2,51 @@
 
 所有可感知的界面与功能变化都会记录在这里。格式参考「 Keep a Changelog 」，版本号遵循 语义化版本（主版本.次版本.修订号）。
 
+## v2.26.1 — 2027-01-02
+
+**修复：预览里内联 SVG 整张图变成纯黑（用户截图复现）**。基线为 v2.26.0（versionCode 147），版本号升至 v2.26.1（versionCode 148），SemVer 记为 Patch（只修缺陷，不改数据 / 备份 / 协议）。**未构建 APK/AAB**；新增的纯 Kotlin 预处理已在 JVM 上用 Kotlin 2.0.21 + JUnit 4 实际执行，并用 Chromium 对拍验证（见第 4 节）。
+
+### 1. 现象与根因
+
+用户截图：浅色主题的预览页里，原本是一张「多元宇宙分支」流程图的 SVG（编辑态可见 `<rect class="node-bg c-teal" …/>`、`<text class="node-text" …>`、`.panel` 等 class 写法），渲染结果只剩三块**纯黑圆角矩形**，里面看不到任何文字和彩色节点。
+
+根因在 AndroidSVG 1.4 的 CSS 解析器（`CSSParser`，已对照其 1.4 源码核对）：
+
+| 触发点 | AndroidSVG 1.4 的行为 |
+|---|---|
+| `<style>` 里的 CSS 自定义属性声明（`:root { --bg: #fff; --panel: #fff; … }`，AI 生成的 SVG 极常见） | `CSSTextScanner.nextIdentifier()` 不认 `--bg`，返回 null → `parseDeclarations` 抛「Expected ':'」→ `parseRuleset` 捕获后**终止整个样式表解析**，后面的 `.panel{fill:var(--panel)}`、`.c-teal{fill:var(--teal)}` 等规则全部丢失 |
+| `var(--x)` 写在声明值里 | 即使样式表没被前面的自定义属性带崩，`fill: var(--x)` 交给 `parseColourSpecifer` 也会解析失败并返回 null（被 try/catch 吞掉）→ 该声明不生效 |
+| `@media (prefers-color-scheme: dark) { … }` | `parseMediaList` 把 `prefers-color-scheme` 当媒体类型后，遇到 `:` 而不是 `{` → 抛「Invalid @media rule」→ 同样**终止整个样式表解析** |
+| `:is()` / `:where()` / `::before` 等 Selectors 4 语法 | 抛「Unsupported pseudo class」→ 终止整个样式表解析 |
+
+样式表一旦丢失（或 `fill` 声明失效），SVG 的 `fill` 就回落到规范默认值 **黑色**：`.panel`、`.node-bg` 等矩形全是黑底，`.node-text` 的文字也是黑色，于是一整张图看上去就是「三块纯黑」。
+
+### 2. 修复内容
+
+新增 `ui/SvgCssSupport.kt`（纯 Kotlin，可 JVM 单测），在 `SVG.getFromString` 之前对 SVG 做兼容预处理：
+
+1. **CSS 变量**：解析 `<style>` 里所有 `--name: value` 声明（`:root` / `svg` / 任意选择器，后定义覆盖先定义，支持 `style="--x:…"` 内联定义）；从规则中删除自定义属性声明，把 `var(--x)`、`var(--x, fallback)` 及嵌套变量递归展开成实际值；无法解析的变量用主题中性色兜底（浅色主题 `#334155`、深色主题 `#E2E8F0`），不再回落成黑色。
+2. **`@media`**：`(prefers-color-scheme: dark/light)` 按**应用当前深浅色**（`surface` 亮度判定）只保留匹配的一支并展开内部规则——SVG 现在跟随应用主题；`print` 丢弃；其余无法求值的特性查询保留内容；`@supports` / `@keyframes` / `@font-face` / `@import` / `@charset` 等 at-rule 整条丢弃。
+3. **选择器**：含 AndroidSVG 不支持的伪类（`:is` `:where` `:has` `:focus-visible` 等）、伪元素（`::`）或 CSS 嵌套（`&`）的规则整条丢弃，不再让一条坏选择器把整张样式表带崩；受支持的规则（含 `:hover`、`:root`、`:nth-child` 等）保留。
+4. **颜色写法**：`rgb(r g b / a)`、`hsl(h s% l% / a)` 等现代空格 / 斜杠语法转成 `rgba(r,g,b,a)` / `hsla(...)`；`oklch()`、`color-mix()`、`lab()` 等 AndroidSVG 解析不了的颜色值替换为主题中性色（CSS 规则、内联 `style` 与 `fill="…"` / `stroke="…"` 等呈现属性三处都处理）；`#hex`、命名色、`none`、`currentColor`、`transparent`、`url(#grad)` 原样保留。
+5. **`<style>` 规范化输出**：去掉 CDATA / `<!-- -->` / 注释 / `!important`，重新输出干净的 `选择器{属性:值;…}`；`url(data:…;base64,…)` 里的分号不会被误当声明分隔符。
+6. `Markdown.kt`：`renderSvgToBitmap(svg, density, darkTheme)` 先调 `SvgCssSupport.prepareSvg(svg, darkTheme)` 再交给 AndroidSVG；`SvgRenderCache` 的键增加 `darkTheme`，切换深浅色主题后重新渲染并缓存；`MarkdownSvgImage` 用 `MaterialTheme.colorScheme.surface` 亮度判定深色主题。
+7. 不改变原有安全边界（仍在校验阶段拒绝 `<script`、超限、非 `<svg>` 根元素）；预处理只作用于已通过校验、即将渲染的 SVG 文本。
+
+### 3. 保留 / 兼容
+
+- 不含 `<style>`、也不含 `var()` / 现代颜色写法的 SVG：输出与输入语义一致（无样式、普通 `fill="red"` 等不受影响）。
+- 用户提供的 SVG 原文（`svg` 字段）不改写：预处理只发生在渲染前的临时字符串上，预览、复制、备份仍是原文。
+- 依赖、数据库、备份、WebDAV、偏好文件均未改动。
+
+### 4. 测试与验证
+
+- 新增 `SvgCssSupportTest`（13 项）：`:root` 变量展开到 class 规则、`@media (prefers-color-scheme)` 随深浅色取舍、未定义变量的主题兜底、`var()` fallback 与嵌套 / 前向引用、内联 `style="--x"` 变量提取与清理、不支持的伪类规则被丢弃但保留其余规则、`@charset/@import/@supports/@keyframes/@media print` 丢弃与 `@media screen` 展开、注释 / CDATA / `!important` 规范化、`rgb()/hsl()` 斜杠语法转换、`oklch()/color-mix()` 兜底、呈现属性与内联 style 的颜色规范化、类截图结构的整份图示样式表（亮 / 暗两套断言）、无样式 SVG 原样返回。
+- **实际执行**：`SvgCssSupport.kt` + `SvgCssSupportTest.kt` 用 Kotlin 2.0.21（JDK 17）编译并以 JUnit 4.13.2 运行：13/13 通过。
+- **浏览器对拍**：把「复刻截图结构的图示 SVG」原始版与预处理版分别放进 Chromium（Playwright），在 `prefers-color-scheme: light` 与 `dark` 两种配色下截图逐像素比较：原始版（浏览器原生支持 `var()` 与 `@media`）与预处理版差异像素为 0（亮色均 246/248/249 色调、暗色均 24/34/52 色调），证明预处理后的颜色与原始 CSS 语义等价。
+- 已对照 AndroidSVG 1.4 源码（`CSSParser.java` / `SVGParser.java`）确认 `--name`、`var()`、特性查询 `@media`、Selectors 4 伪类会分别导致样式表终止或声明失效并回落黑色，以及 `rgb/rgba/hsl/hsla` 只支持逗号或空格数值、不支持 `/` 透明度写法。
+- **未执行**：Android / Compose 完整编译、`./gradlew test` 与真机位图渲染（按约定不构建）；`Markdown.kt` 改动只做语法扫描、括号配平与单位纪律检查（0 违规）。
+
 ## v2.26.0 — 2027-01-01
 
 **合并用户的内联 SVG「图片渲染」并修复其问题**。基线为本仓库 v2.25.0（versionCode 146）；用户上传的 `an-jian-notes-v2.23.0-source.zip` 实际是基于 v2.22.1 的源码 + 内联 SVG 渲染（AndroidSVG 1.4），**不包含** v2.23.0 / v2.24.0（公式） / v2.25.0（文本格式）的改动。本版以 v2.25.0 为基线把用户的 SVG 功能完整合入，同时修掉其代码与测试里的若干编译 / 运行时 / 安全问题，版本号升至 v2.26.0（versionCode 147），SemVer 记为 Minor。**按约定未构建 APK/AAB**；纯函数部分已在 JVM 上用 Kotlin 2.0.21 + JUnit 4 实际执行（见第 6 节），AndroidSVG 位图渲染与 Compose 集成只做静态核对 + 对照 AndroidSVG 1.4 的 javap 签名。

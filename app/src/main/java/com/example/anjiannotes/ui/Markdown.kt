@@ -690,16 +690,17 @@ private object SvgRenderCache {
     private const val MAX_ENTRIES = 8
     private const val MAX_TOTAL_PIXELS = 12_000_000L
 
-    private data class Key(val svg: String, val density: Float)
+    private data class Key(val svg: String, val density: Float, val darkTheme: Boolean)
 
     private val entries = LinkedHashMap<Key, SvgRenderResult.Success>(16, 0.75f, true)
 
     @Synchronized
-    fun get(svg: String, density: Float): SvgRenderResult.Success? = entries[Key(svg, density)]
+    fun get(svg: String, density: Float, darkTheme: Boolean): SvgRenderResult.Success? =
+        entries[Key(svg, density, darkTheme)]
 
     @Synchronized
-    fun put(svg: String, density: Float, value: SvgRenderResult.Success) {
-        entries[Key(svg, density)] = value
+    fun put(svg: String, density: Float, darkTheme: Boolean, value: SvgRenderResult.Success) {
+        entries[Key(svg, density, darkTheme)] = value
         // 访问顺序（accessOrder = true）下迭代器从头开始就是最久未使用的条目
         val iterator = entries.entries.iterator()
         while (iterator.hasNext()) {
@@ -719,10 +720,15 @@ private object SvgRenderCache {
  *   2048 宽 × 40 万高的位图直接 OOM；现在宽、高同时受 2048px 单边上限约束；
  * - `documentWidth/documentHeight` 可能是 NaN / Infinity（百分比尺寸等），先做有限性判断；
  * - 渲染结果进入 [SvgRenderCache]，同一张图不重复渲染。
+ *
+ * 另外在解析前先做 AndroidSVG 的 CSS 兼容预处理（[SvgCssSupport]）：带 `--变量 / var()`、
+ * `@media (prefers-color-scheme)` 或 `:is()` 的 `<style>` 会让 AndroidSVG 1.4 的 CSS 解析器
+ * 抛错并丢弃整个样式表，所有图形回落成默认黑色填充——这就是「整张图直接变黑」的原因。
  */
-private fun renderSvgToBitmap(svg: String, density: Float): SvgRenderResult {
+private fun renderSvgToBitmap(svg: String, density: Float, darkTheme: Boolean): SvgRenderResult {
     return try {
-        val document = com.caverock.androidsvg.SVG.getFromString(svg)
+        val preparedSvg = SvgCssSupport.prepareSvg(svg, darkTheme)
+        val document = com.caverock.androidsvg.SVG.getFromString(preparedSvg)
         val box = try { document.documentViewBox } catch (_: Exception) { null }
         val logicalWidth = document.documentWidth.takeIf { it.isFinite() && it > 0f } ?: box?.width() ?: 0f
         val logicalHeight = document.documentHeight.takeIf { it.isFinite() && it > 0f } ?: box?.height() ?: 0f
@@ -764,11 +770,15 @@ private fun MarkdownSvgImage(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current.density
-    var result by remember(svg, density) { mutableStateOf<SvgRenderResult?>(SvgRenderCache.get(svg, density)) }
-    LaunchedEffect(svg, density) {
+    // 跟随应用当前深浅色：<style> 里的 prefers-color-scheme 分支按它取舍，缺省变量兜底色也按它选
+    val darkTheme = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    var result by remember(svg, density, darkTheme) {
+        mutableStateOf<SvgRenderResult?>(SvgRenderCache.get(svg, density, darkTheme))
+    }
+    LaunchedEffect(svg, density, darkTheme) {
         if (result == null) {
-            val rendered = withContext(Dispatchers.Default) { renderSvgToBitmap(svg, density) }
-            if (rendered is SvgRenderResult.Success) SvgRenderCache.put(svg, density, rendered)
+            val rendered = withContext(Dispatchers.Default) { renderSvgToBitmap(svg, density, darkTheme) }
+            if (rendered is SvgRenderResult.Success) SvgRenderCache.put(svg, density, darkTheme, rendered)
             result = rendered
         }
     }

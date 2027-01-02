@@ -13,7 +13,7 @@
 | 本地数据 | 使用 Room/SQLite 保存笔记和收藏夹；首次运行自动创建“默认收藏夹”。 |
 | Markdown | 自动识别常见 Markdown 语法，也可手动切换格式；预览支持标题、强调、列表、引用、代码、分隔线、链接和表格。 |
 | 文本格式 | 标题支持 ATX（`#`，尾部闭合 `#` 自动去除）与 Setext（`===` / `---`）；引用支持嵌套（`>>`）逐级缩进、左侧主题色引用条与 `>` 空行分段；无序列表支持任务清单 `- [ ]` / `- [x]`（只读复选框）；行内支持 `==高亮==`、`<u>下划线</u>`、`<https://…>` 自动链接与图片 `![alt](url)`（独占一行显示为「图片链接卡片」，离线不加载网络图片，点击用浏览器打开）；有序列表序号宽度随位数自适应。 |
-| 内联 SVG | `![描述](data:image/svg+xml,...)`（base64 与 UTF-8 百分号编码）或直接粘贴的 `<svg>…</svg>` 原文块在预览中离线渲染为位图（AndroidSVG 1.4，Apache-2.0，纯静态渲染、不执行 SVG 内嵌脚本）；单边位图 ≤ 2048px、原文 ≤ 512KB、含 `<script` 拒绝；渲染失败回退提示文本；列表摘要只显示 alt；纯文本笔记含自包含 SVG 时自动按 Markdown 预览。 |
+| 内联 SVG | `![描述](data:image/svg+xml,...)`（base64 与 UTF-8 百分号编码）或直接粘贴的 `<svg>…</svg>` 原文块在预览中离线渲染为位图（AndroidSVG 1.4，Apache-2.0，纯静态渲染、不执行 SVG 内嵌脚本）；支持 SVG `<style>` 里的 CSS 变量（`--x` / `var()`，含 fallback 与嵌套）、`@media (prefers-color-scheme)`（跟随应用深浅色）、现代 `rgb()/hsl()` 斜杠语法；渲染前会做 AndroidSVG CSS 兼容预处理（移除不支持的 at-rule / 伪类、展开变量、颜色兜底，避免整图变黑）；单边位图 ≤ 2048px、原文 ≤ 512KB、含 `<script` 拒绝；渲染结果 LRU 缓存；渲染失败回退提示文本；列表摘要只显示 alt；纯文本笔记含自包含 SVG 时自动按 Markdown 预览。 |
 | 数学公式 | 识别 `$…$` / `\(…\)` 行内公式与 `$$…$$` / `\[…\]` / ```` ```math ```` 围栏独立公式；独立公式按 TeX 盒模型离线排版（分式上下堆叠、根式与根指数、上下标、求和/积分上下限、矩阵与分段函数、自适应定界符、重音与上下划线、\text 中文），行内公式线性化为 Unicode 数学文本（`a/b`、`√x`、`x²`、`∑ᵢ₌₁ⁿ`），单个 `$` 收紧边界避免把价格写法当公式。全部离线、无第三方渲染库。 |
 | 搜索与收藏夹 | 支持按标题和正文搜索，可创建、切换、移动和删除自定义收藏夹。删除时笔记会安全迁回默认收藏夹；默认收藏夹与“星标笔记”系统入口受保护。星标不会改变笔记原有收藏夹归属。 |
 | 列表多选 | 长按任意笔记可进入多选模式；随后可点击增减选择，并批量加入星标或批量删除。 |
@@ -38,11 +38,12 @@
 | `app/src/main/java/com/example/anjiannotes/data/WebDavSupport.kt` | WebDAV 配置存储、加密与增量上传。 |
 | `app/src/main/java/com/example/anjiannotes/ui/` | Markdown 渲染、文本导入及格式识别；`MarkdownTextSupport.kt` 为文本格式识别的纯函数（任务清单、Setext、闭合 `#`、高亮 / 下划线 / 自动链接、图片行、摘要清洗）。 |
 | `app/src/main/java/com/example/anjiannotes/ui/SvgSupport.kt` | 内联 SVG 的识别、data URI 解码、安全校验与摘要清洗（纯函数）；位图渲染与 LRU 缓存在 `Markdown.kt` 的 UI 层，渲染依赖 AndroidSVG 1.4。 |
+| `app/src/main/java/com/example/anjiannotes/ui/SvgCssSupport.kt` | AndroidSVG 的 CSS 兼容预处理（纯函数）：解析 / 移除 CSS 自定义属性并展开 `var()`、按应用主题取舍 `@media (prefers-color-scheme)`、丢弃不支持的 at-rule 与伪类、规范化 `rgb()/hsl()` 语法并为无法解析的颜色兜底。 |
 | `app/src/main/java/com/example/anjiannotes/ui/math/` | 离线公式支持：定界符识别（`MathNotation`）、LaTeX 子集解析（`MathLatexParser` / `MathSymbols` / `MathModel`）、行内线性化（`MathLinearizer`）、纯 Kotlin 盒模型排版引擎（`MathLayout`）与 Compose 绘制（`MathFormula`）。 |
 | `app/src/main/java/com/example/anjiannotes/ui/WindowSizeClass.kt` | 窗口尺寸分类（宽度四档 + 高度三档，Material3 断点）与响应式判定。 |
 | `app/src/main/java/com/example/anjiannotes/ui/AdaptiveLayout.kt` | 分类驱动的布局分档（内边距、内容限宽、抽屉限宽、双栏开关与列表 pane 宽度）与对话框自适应组件。 |
 | `app/src/main/java/com/example/anjiannotes/ui/theme/` | Material 3 主题、配色与外观偏好持久化。 |
-| `app/src/test/` | 备份、Markdown、导入、数据模型、收藏夹排序（`FolderOrderTest`）、窗口尺寸分类、格式判定（`NoteFormatResolutionTest`）、批量选择收敛（`NoteListSelectionTest`）、公式解析 / 线性化 / 定界符识别 / 盒模型排版（`ui/math/` 三个测试类）、文本格式识别纯函数（`MarkdownTextSupportTest`）、内联 SVG（`SvgSupportTest`）与单位纪律守护的单元测试（共 25 个测试类 / 197 项）。 |
+| `app/src/test/` | 备份、Markdown、导入、数据模型、收藏夹排序（`FolderOrderTest`）、窗口尺寸分类、格式判定（`NoteFormatResolutionTest`）、批量选择收敛（`NoteListSelectionTest`）、公式解析 / 线性化 / 定界符识别 / 盒模型排版（`ui/math/` 三个测试类）、文本格式识别纯函数（`MarkdownTextSupportTest`）、内联 SVG（`SvgSupportTest`）、SVG 的 CSS 兼容预处理（`SvgCssSupportTest`）与单位纪律守护的单元测试（共 26 个测试类 / 210 项）。 |
 
 ## 构建要求
 
