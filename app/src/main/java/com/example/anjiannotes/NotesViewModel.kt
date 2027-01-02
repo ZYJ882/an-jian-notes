@@ -11,6 +11,8 @@ import com.example.anjiannotes.data.FolderSelectionPreferences
 import com.example.anjiannotes.data.FolderEntity
 import com.example.anjiannotes.data.MarkdownZipBackupCodec
 import com.example.anjiannotes.data.NoteEntity
+import com.example.anjiannotes.data.NoteFormatOverrideStore
+import com.example.anjiannotes.data.NotePositionStore
 import com.example.anjiannotes.data.NotesRepository
 import com.example.anjiannotes.data.PlainTextBackupCodec
 import com.example.anjiannotes.data.STARRED_FOLDER
@@ -18,6 +20,7 @@ import com.example.anjiannotes.data.WebDavBackupClient
 import com.example.anjiannotes.data.WebDavConfig
 import com.example.anjiannotes.data.WebDavRemoteSnapshot
 import com.example.anjiannotes.data.WebDavConfigStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -35,19 +38,28 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 enum class WebDavTask { IDLE, BACKUP, RESTORE }
 
+/** 搜索输入防抖窗口（毫秒）。 */
+private const val SEARCH_DEBOUNCE_MS = 180L
+
+@OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class NotesViewModel(
     private val repository: NotesRepository,
     private val webDavConfigStore: WebDavConfigStore,
     private val webDavBackupClient: WebDavBackupClient,
     private val folderSelectionPreferences: FolderSelectionPreferences,
-    private val appSortingPreferences: AppSortingPreferences
+    private val appSortingPreferences: AppSortingPreferences,
+    // 笔记的阅读位置 / 光标 / 显示格式是本地界面偏好：删除笔记与恢复备份时由这里统一清理，
+    // 避免 id 被 SQLite 复用时新笔记继承旧状态（之前只在详情页零散维护，删除路径完全没清）。
+    private val notePositionStore: NotePositionStore,
+    private val noteFormatOverrideStore: NoteFormatOverrideStore
 ) : ViewModel() {
     private val searchQuery = MutableStateFlow("")
     private val selectedFolderId = MutableStateFlow(folderSelectionPreferences.load())
-    private val configuredWebDav = MutableStateFlow(webDavConfigStore.load())
+    // WebDAV 配置解密要走 AndroidKeyStore（首次还要生成密钥），不能在主线程构造里同步做；
+    // 先给空值，由 init 在 IO 线程读出后回填（见下方 compareAndSet：用户已保存的配置不会被覆盖）。
+    private val configuredWebDav = MutableStateFlow<WebDavConfig?>(null)
     private val webDavTaskState = MutableStateFlow(WebDavTask.IDLE)
     private val noteSortByOpen = MutableStateFlow(appSortingPreferences.loadNoteListByRecentOpen())
 
@@ -66,7 +78,9 @@ class NotesViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val notes: StateFlow<List<NoteEntity>> = combine(
-        searchQuery.debounce(180),
+        // 只在用户真正输入（非空关键词）时做 180ms 防抖：空关键词立即出列表。
+        // 旧实现对「空查询」也同样等待 180ms，冷启动与清空搜索都要多等一次防抖窗口才刷新列表。
+        searchQuery.debounce { query -> if (query.isBlank()) 0L else SEARCH_DEBOUNCE_MS },
         selectedFolderId,
         noteSortByOpen
     ) { query, folderId, sortByOpen -> Triple(query, folderId, sortByOpen) }
@@ -75,6 +89,23 @@ class NotesViewModel(
 
     init {
         viewModelScope.launch { repository.ensureDefaultFolder() }
+        viewModelScope.launch {
+            val stored = withContext(Dispatchers.IO) { runCatching { webDavConfigStore.load() }.getOrNull() }
+            // 只在用户尚未保存新配置（仍为空）时回填，避免慢一步的读取把刚保存的配置冲掉。
+            if (stored != null) configuredWebDav.compareAndSet(null, stored)
+        }
+    }
+
+    /**
+     * 与 runCatching 的区别：取消异常照常向上传播。
+     * 旧实现把 CancellationException 也当成业务失败，页面/进程回收时会误触发 onFailure 提示。
+     */
+    private suspend fun <T> runSafely(action: suspend () -> T): Result<T> = try {
+        Result.success(action())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Throwable) {
+        Result.failure(error)
     }
 
     private fun <T> launchResult(
@@ -84,7 +115,7 @@ class NotesViewModel(
         action: suspend () -> T
     ) {
         viewModelScope.launch {
-            val result = withContext(Dispatchers.Default) { runCatching { action() } }
+            val result = withContext(Dispatchers.Default) { runSafely { action() } }
             result.onSuccess(onSuccess)
                 .onFailure { onFailure(it.message ?: fallbackMessage) }
         }
@@ -114,11 +145,24 @@ class NotesViewModel(
     private fun <T> launchDeferred(action: suspend () -> T): Deferred<T> {
         val result = CompletableDeferred<T>()
         viewModelScope.launch {
-            withContext(Dispatchers.Default) { runCatching { action() } }
-                .onSuccess(result::complete)
-                .onFailure(result::completeExceptionally)
+            try {
+                val outcome = withContext(Dispatchers.Default) { runSafely { action() } }
+                outcome.onSuccess(result::complete)
+                    .onFailure(result::completeExceptionally)
+            } finally {
+                // 作用域被取消（页面/进程回收）时也要给出终态，避免 await 方永久挂起。
+                if (!result.isCompleted) result.completeExceptionally(CancellationException("保存任务已取消"))
+            }
         }
         return result
+    }
+
+    /** 笔记被彻底删除后，清掉它在本地偏好里的阅读位置、光标与显示格式覆盖。 */
+    private fun forgetNotePreferences(noteIds: Collection<Long>) {
+        noteIds.forEach { id ->
+            notePositionStore.remove(id)
+            noteFormatOverrideStore.remove(id)
+        }
     }
 
     private fun persistWebDavConfig(config: WebDavConfig): WebDavConfig = config.normalized().also { normalized ->
@@ -132,7 +176,9 @@ class NotesViewModel(
         action: suspend (Collection<Long>) -> Int
     ) {
         viewModelScope.launch {
-            onComplete(withContext(Dispatchers.Default) { action(ids) })
+            // 批量操作失败不能把异常抛回 viewModelScope（会直接崩溃）；与单条操作一致地吞掉并停止回调。
+            val changed = withContext(Dispatchers.Default) { runSafely { action(ids) } }
+            changed.onSuccess(onComplete)
         }
     }
 
@@ -251,6 +297,7 @@ class NotesViewModel(
             try {
                 // Room 的 restoreSnapshot 在单事务内替换数据；任何下载或校验失败都发生在事务之前。
                 withContext(Dispatchers.Default) { repository.restoreSnapshot(remote.snapshot) }
+                resetLocalStateAfterRestore()
                 onSuccess("已恢复 ${remote.snapshot.notes.size} 条笔记和 ${remote.snapshot.folders.size} 个收藏夹")
             } catch (error: Throwable) {
                 onFailure(error.message ?: "WebDAV 恢复失败，原有本地数据未修改")
@@ -310,10 +357,23 @@ class NotesViewModel(
         launchResult("备份导入失败，请确认文件完整", onSuccess, onFailure) {
             val snapshot = decode()
             repository.restoreSnapshot(snapshot)
-            selectedFolderId.value = DEFAULT_FOLDER_ID
-            searchQuery.value = ""
+            resetLocalStateAfterRestore()
             "已恢复 ${snapshot.folders.size} 个收藏夹和 ${snapshot.notes.size} 条笔记"
         }
+    }
+
+    /**
+     * 恢复备份后的统一收尾：整库 id 空间被重建，
+     * - 显示格式覆盖与阅读 / 光标位置必须整表清空，否则旧笔记的偏好会落到同 id 的新笔记上；
+     * - 当前收藏夹回到默认收藏夹，并通过 [selectFolder] 写回偏好（旧实现只改内存值，
+     *   重启后又跳回一个可能已被备份覆盖掉的收藏夹，列表因此为空）；
+     * - 清空搜索关键词，避免恢复出来的笔记被旧关键词过滤掉。
+     */
+    private fun resetLocalStateAfterRestore() {
+        noteFormatOverrideStore.clear()
+        notePositionStore.clear()
+        searchQuery.value = ""
+        selectFolder(DEFAULT_FOLDER_ID)
     }
 
     /**
@@ -368,10 +428,10 @@ class NotesViewModel(
     fun copyNoteToFolder(
         note: NoteEntity,
         folderId: Long,
-        onSuccess: () -> Unit,
+        onSuccess: (Long) -> Unit,
         onFailure: (String) -> Unit
     ) {
-        launchResult("复制笔记失败", { onSuccess() }, onFailure) {
+        launchResult("复制笔记失败", onSuccess, onFailure) {
             repository.save(
                 note.copy(
                     id = 0L,
@@ -380,19 +440,21 @@ class NotesViewModel(
                     updatedAt = System.currentTimeMillis()
                 )
             )
-            Unit
         }
     }
 
+    // 星标 / 置顶只更新对应的一列：不再整行 upsert。
+    // 旧实现用卡片快照整行覆盖，双栏下若同一篇笔记正在编辑，这次写入会把尚未保存的
+    // 新正文覆盖回旧内容（反之亦然）；单列 UPDATE 与正文、updatedAt 完全无关。
     fun toggleStar(note: NoteEntity) {
         viewModelScope.launch {
-            repository.save(note.copy(isPinned = !note.isPinned))
+            runCatching { repository.setStarred(note.id, !note.isPinned) }
         }
     }
 
     fun toggleTopPin(note: NoteEntity) {
         viewModelScope.launch {
-            repository.save(note.copy(isTopPinned = !note.isTopPinned))
+            runCatching { repository.setTopPinned(note.id, !note.isTopPinned) }
         }
     }
 
@@ -406,7 +468,8 @@ class NotesViewModel(
         onFailure: (String) -> Unit
     ) {
         launchResult("收藏夹删除失败，请重试", onSuccess, onFailure) {
-            repository.deleteFolder(folderId)
+            val removedNoteIds = repository.deleteFolder(folderId)
+            forgetNotePreferences(removedNoteIds)
             if (selectedFolderId.value == folderId) selectFolder(DEFAULT_FOLDER_ID)
             "收藏夹和其中笔记已删除"
         }
@@ -432,11 +495,23 @@ class NotesViewModel(
     }
 
     fun deleteNote(id: Long) {
-        viewModelScope.launch { repository.delete(id) }
+        viewModelScope.launch {
+            // runSafely：取消异常照常传播，不会在作用域销毁时被当成删除成功去清偏好。
+            val deleted = runSafely { repository.delete(id) }.isSuccess
+            if (deleted) forgetNotePreferences(listOf(id))
+        }
     }
 
     fun deleteNotes(ids: Collection<Long>, onComplete: (Int) -> Unit) {
-        runBulkNoteAction(ids, onComplete, repository::deleteMany)
+        runBulkNoteAction(
+            ids = ids,
+            onComplete = { changed ->
+                // 只有真正删除成功后才清偏好：失败时笔记还在列表里，阅读位置不能丢。
+                forgetNotePreferences(ids)
+                onComplete(changed)
+            },
+            action = repository::deleteMany
+        )
     }
 
     fun starNotes(ids: Collection<Long>, onComplete: (Int) -> Unit) {
@@ -449,11 +524,21 @@ class NotesViewModelFactory(
     private val webDavConfigStore: WebDavConfigStore,
     private val webDavBackupClient: WebDavBackupClient,
     private val folderSelectionPreferences: FolderSelectionPreferences,
-    private val appSortingPreferences: AppSortingPreferences
+    private val appSortingPreferences: AppSortingPreferences,
+    private val notePositionStore: NotePositionStore,
+    private val noteFormatOverrideStore: NoteFormatOverrideStore
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         require(modelClass.isAssignableFrom(NotesViewModel::class.java))
-        return NotesViewModel(repository, webDavConfigStore, webDavBackupClient, folderSelectionPreferences, appSortingPreferences) as T
+        return NotesViewModel(
+            repository,
+            webDavConfigStore,
+            webDavBackupClient,
+            folderSelectionPreferences,
+            appSortingPreferences,
+            notePositionStore,
+            noteFormatOverrideStore
+        ) as T
     }
 }

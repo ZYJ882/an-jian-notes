@@ -31,4 +31,21 @@ class PlainTextBackupCodecTest {
         assertEquals(snapshot.notes.single().folderId, restored.notes.single().folderId)
         assertEquals(snapshot.notes.single().isTopPinned, restored.notes.single().isTopPinned)
     }
+
+    @Test
+    fun plainTextBackup_keepsTrailingNewlineAndPlainContent() {
+        val snapshot = BackupSnapshot(
+            folders = listOf(DEFAULT_FOLDER),
+            notes = listOf(
+                NoteEntity(id = 1, title = "结尾有换行", content = "第一行\n第二行\n", folderId = DEFAULT_FOLDER_ID),
+                NoteEntity(id = 2, title = "没有换行", content = "只有一行", folderId = DEFAULT_FOLDER_ID),
+                NoteEntity(id = 3, title = "空正文", content = "", folderId = DEFAULT_FOLDER_ID)
+            )
+        )
+
+        val restored = PlainTextBackupCodec.decode(PlainTextBackupCodec.encode(snapshot))
+
+        assertEquals(snapshot.notes.map { it.content }, restored.notes.map { it.content })
+        assertEquals(snapshot.notes.map { it.title }, restored.notes.map { it.title })
+    }
 }

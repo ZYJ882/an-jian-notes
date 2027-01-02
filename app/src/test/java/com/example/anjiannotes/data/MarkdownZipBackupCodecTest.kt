@@ -52,6 +52,27 @@ class MarkdownZipBackupCodecTest {
         assertTrue(markdown.endsWith("- 保留最后换行\n"))
     }
 
+    @Test
+    fun markdownZip_roundTripsTitleWithBackslashEscapes() {
+        // 标题里真正的「反斜杠 + n」与引号必须原样往返：旧解码按固定顺序 replace，会把它误还原成换行。
+        val snapshot = BackupSnapshot(
+            folders = listOf(DEFAULT_FOLDER),
+            notes = listOf(
+                NoteEntity(
+                    id = 5,
+                    title = "路径 C:\\temp\\n 与 \"引号\"",
+                    content = "正文",
+                    folderId = DEFAULT_FOLDER_ID
+                )
+            )
+        )
+
+        val decoded = MarkdownZipBackupCodec.decode(MarkdownZipBackupCodec.encode(snapshot, appVersion = "2.23.0"))
+
+        assertEquals(snapshot.notes.single().title, decoded.notes.single().title)
+        assertEquals("正文", decoded.notes.single().content)
+    }
+
     private fun zipOf(vararg entries: Pair<String, ByteArray>): ByteArray {
         val output = ByteArrayOutputStream()
         ZipOutputStream(output).use { zip ->

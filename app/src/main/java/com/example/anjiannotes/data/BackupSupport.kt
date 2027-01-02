@@ -125,9 +125,13 @@ object PlainTextBackupCodec {
             appendLine("isPinned=${note.isPinned}")
             appendLine("isTopPinned=${note.isTopPinned}")
             appendLine("isMarkdown=${note.isMarkdown}")
+            // 正文是否以换行结尾单独记一行：旧格式用「末尾没有换行就补一个」再在解码时无条件
+            // 去掉一个换行，正文自带结尾换行时会被吃掉（"第一行\n" 往返后变成 "第一行"）。
+            // 新键对旧解码器是未知字段（被忽略），旧文件缺这个键时按旧规则处理，向后兼容。
+            appendLine("trailingNewline=${note.content.endsWith('\n')}")
             appendLine("[[CONTENT]]")
             append(note.content)
-            if (!note.content.endsWith('\n')) appendLine()
+            appendLine()
             appendLine("[[/CONTENT]]")
             appendLine("[[/NOTE]]")
             appendLine()
@@ -174,10 +178,13 @@ object PlainTextBackupCodec {
                     require(index < lines.size) { "笔记备份正文不完整" }
                     index++
                     require(index < lines.size && lines[index].trim() == "[[/NOTE]]") { "笔记备份结束标记不完整" }
+                    // 新版写入的 trailingNewline 决定是否保留正文末尾的换行；旧文件没有该键，沿用旧规则去掉补出的换行。
+                    val joinedContent = contentLines.joinToString("\n")
+                    val content = if (values["trailingNewline"] == "true") joinedContent else joinedContent.removeSuffix("\n")
                     notes += NoteEntity(
                         id = values.requiredLong("id"),
                         title = values["title"].orEmpty(),
-                        content = contentLines.joinToString("\n").removeSuffix("\n"),
+                        content = content,
                         color = values.longOr("color", 0xFFF5F0E8),
                         createdAt = values.longOr("createdAt", System.currentTimeMillis()),
                         updatedAt = values.longOr("updatedAt", System.currentTimeMillis()),
@@ -362,9 +369,36 @@ object MarkdownZipBackupCodec {
         .replace("\"", "\\\"")
         .replace("\n", "\\n") + "\""
 
+    /**
+     * [yamlQuote] 的逆操作：逐字符单遍扫描。
+     * 旧实现按固定顺序做三次 replace：`\\n` 先被当成「转义换行」替换，标题里真正的
+     * 「反斜杠 + n」（写入时为 `\\n`，三个字符）就会被错误地变成一个反斜杠加换行。
+     * 单遍扫描遇到反斜杠只看紧跟的一个字符，既不会二次转义，也保证任意标题原样往返。
+     */
     private fun yamlUnquote(value: String): String {
-        val unwrapped = value.removePrefix("\"").removeSuffix("\"")
-        return unwrapped.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
+        if (value.length < 2 || !value.startsWith("\"") || !value.endsWith("\"")) return value
+        val body = value.substring(1, value.length - 1)
+        val builder = StringBuilder(body.length)
+        var index = 0
+        while (index < body.length) {
+            val character = body[index]
+            if (character == '\\' && index + 1 < body.length) {
+                when (val escaped = body[index + 1]) {
+                    'n' -> builder.append('\n')
+                    '"' -> builder.append('"')
+                    '\\' -> builder.append('\\')
+                    else -> {
+                        builder.append('\\')
+                        builder.append(escaped)
+                    }
+                }
+                index += 2
+            } else {
+                builder.append(character)
+                index++
+            }
+        }
+        return builder.toString()
     }
 
     private fun Map<String, String>.requiredLong(key: String): Long = this[key]?.toLongOrNull()

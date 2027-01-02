@@ -250,10 +250,15 @@ class WebDavBackupClient(context: Context) {
     private fun listFiles(url: String, auth: String): Set<String> {
         val body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:propfind xmlns:d=\"DAV:\"><d:propname/></d:propfind>".toByteArray()
         val response = request(url, "PROPFIND", auth, body, mapOf("Depth" to "1", "Content-Type" to "application/xml"))
+        // 集合自身的条目由服务端按请求 URL 的路径回显（目录本身不需要当成文件处理）：
+        // 只按「与请求目录同名」排除它——旧实现用 contains("notes") 一刀切，连 id 文件
+        // 碰巧带 notes 字样的正常笔记（如自定义命名或迁移来的文件）都会被漏掉，
+        // 进而被当成远端已删除文件或重复上传、重复修复计数。
+        val selfName = java.net.URLDecoder.decode(url.substringAfterLast('/'), Charsets.UTF_8.name())
         val hrefs = Regex("<[^>]*href[^>]*>(.*?)</[^>]*href>", RegexOption.IGNORE_CASE).findAll(response.body.toString(Charsets.UTF_8))
         return hrefs.mapNotNull { match ->
             val decoded = java.net.URLDecoder.decode(match.groupValues[1], Charsets.UTF_8.name()).trimEnd('/')
-            decoded.substringAfterLast('/').takeIf { it.isNotBlank() && !it.contains("notes") }
+            decoded.substringAfterLast('/').takeIf { it.isNotBlank() && it != selfName }
         }.toSet()
     }
 
@@ -288,7 +293,11 @@ class WebDavBackupClient(context: Context) {
             }
             val code = connection.responseCode
             if (code == 404 && allowNotFound) return Response(code, ByteArray(0))
-            if (code !in 200..299 && code != 207) throw WebDavException(httpMessage("WebDAV 请求", code), code)
+            if (code !in 200..299 && code != 207) {
+                // 错误响应体也要读掉并关闭，否则连接不能及时复用/释放（401/403 时尤其明显）。
+                runCatching { connection.errorStream?.use { it.readBytes() } }
+                throw WebDavException(httpMessage("WebDAV 请求", code), code)
+            }
             Response(code, (connection.inputStream ?: ByteArray(0).inputStream()).use { it.readBytes() })
         } catch (error: WebDavException) {
             throw error

@@ -3,6 +3,7 @@
 package com.example.anjiannotes.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
@@ -12,6 +13,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -24,12 +26,14 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -50,7 +54,9 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -64,13 +70,22 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import com.example.anjiannotes.R
+import com.example.anjiannotes.ui.math.MathBlockView
+import com.example.anjiannotes.ui.math.MathLatexParser
+import com.example.anjiannotes.ui.math.MathLinearizer
+import com.example.anjiannotes.ui.math.MathNotation
+import com.example.anjiannotes.ui.math.MathTextStyle
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 
 /**
  * 轻量 Markdown 文档模型。解析层只负责将原始文本分为文章块；Compose 层只负责排版与交互，
@@ -81,9 +96,24 @@ internal data class MarkdownDocument(internal val blocks: List<MarkdownBlock>)
 internal sealed interface MarkdownBlock {
     data class Heading(val level: Int, val text: SourceText) : MarkdownBlock
     data class Paragraph(val text: SourceText) : MarkdownBlock
-    data class Quote(val lines: List<SourceText>) : MarkdownBlock
+    /** 引用：每行带嵌套深度（> 为 1，>> 为 2 …），空文本行用于段落分隔。 */
+    data class Quote(val lines: List<QuoteLine>) : MarkdownBlock
     data class ListBlock(val items: List<MarkdownListItem>) : MarkdownBlock
     data class Code(val language: String, val content: SourceText, val startOffset: Int) : MarkdownBlock
+
+    /** 独立公式块：$$…$$、\[…\] 或 ```math 围栏，内容为 LaTeX 源码。 */
+    data class Math(val content: SourceText) : MarkdownBlock
+
+    /** 独占一行的图片语法 `![alt](url)`：离线不加载网络图片，显示为可点击的图片链接卡片。 */
+    data class Image(val alt: String, val url: String, val startOffset: Int) : MarkdownBlock
+
+    /**
+     * 内联 SVG 块（合并自用户提供的图片渲染实现）：
+     * `![描述](data:image/svg+xml,...)` 或粘贴的 `<svg>…</svg>` 原文。
+     * [svg] 是解码后的 SVG 原文（渲染用）；[alt] 是搜索展示文本（图片语法取 alt 段，
+     * 原文粘贴块为空），其源偏移映射回原始行内位置。
+     */
+    data class InlineSvg(val svg: String, val alt: SourceText, val startOffset: Int) : MarkdownBlock
     data class Table(
         val header: List<SourceText>,
         val rows: List<List<SourceText>>,
@@ -95,6 +125,14 @@ internal sealed interface MarkdownBlock {
 
 internal data class MarkdownListItem(
     val marker: String,
+    val depth: Int,
+    val text: SourceText,
+    /** 任务清单状态：null 为普通列表项，true 已勾选（[x]），false 未勾选（[ ]）。 */
+    val task: Boolean? = null
+)
+
+/** 引用的一行：嵌套深度 + 去掉 `>` 前缀后的文本。 */
+internal data class QuoteLine(
     val depth: Int,
     val text: SourceText
 )
@@ -122,9 +160,12 @@ internal data class SourceText(
 private fun MarkdownBlock.containsSourceOffset(sourceOffset: Int): Boolean = when (this) {
     is MarkdownBlock.Heading -> text.containsSourceOffset(sourceOffset)
     is MarkdownBlock.Paragraph -> text.containsSourceOffset(sourceOffset)
-    is MarkdownBlock.Quote -> lines.any { it.containsSourceOffset(sourceOffset) }
+    is MarkdownBlock.Quote -> lines.any { it.text.containsSourceOffset(sourceOffset) }
+    is MarkdownBlock.Image -> false
+    is MarkdownBlock.InlineSvg -> alt.containsSourceOffset(sourceOffset)
     is MarkdownBlock.ListBlock -> items.any { it.text.containsSourceOffset(sourceOffset) }
     is MarkdownBlock.Code -> content.containsSourceOffset(sourceOffset)
+    is MarkdownBlock.Math -> content.containsSourceOffset(sourceOffset)
     is MarkdownBlock.Table -> header.any { it.containsSourceOffset(sourceOffset) } ||
         rows.any { row -> row.any { it.containsSourceOffset(sourceOffset) } }
     MarkdownBlock.Divider -> false
@@ -140,6 +181,14 @@ private data class SourceLine(
         val safeStart = startIndex.coerceIn(0, text.length)
         val value = text.substring(safeStart)
         return SourceText(value, IntArray(value.length) { startOffset + safeStart + it })
+    }
+
+    /** 只取行内 [start, endExclusive) 这一段构造 SourceText（如 SVG 图片行的 alt 段）。 */
+    fun sliceAsSourceText(start: Int, endExclusive: Int): SourceText {
+        val from = start.coerceIn(0, text.length)
+        val to = endExclusive.coerceIn(from, text.length)
+        val value = text.substring(from, to)
+        return SourceText(value, IntArray(value.length) { startOffset + from + it })
     }
 }
 
@@ -166,6 +215,8 @@ private val MarkdownHeadingPattern = Regex("^(#{1,6})\\s+(.*)$")
 private val MarkdownListPattern = Regex("^(\\s*)([-+*]|\\d+\\.)\\s+(.*)$")
 private val MarkdownDividerPattern = Regex("^\\s{0,3}(?:---+|\\*\\*\\*+|___+)\\s*$")
 private val MarkdownLinkPattern = Regex("\\[([^\\]]+)]\\((https?://[^\\s)]+)\\)", RegexOption.IGNORE_CASE)
+/** 行内图片：alt 允许为空（`![](url)`），与链接分开匹配。 */
+private val MarkdownImagePattern = Regex("!\\[([^\\]]*)]\\((https?://[^\\s)]+)\\)", RegexOption.IGNORE_CASE)
 private val UrlPattern = Regex("https?://[^\\s)]+", RegexOption.IGNORE_CASE)
 private val MarkdownTableSeparatorPattern = Regex("^:?-{3,}:?$")
 private val MarkdownTablePreviewSeparatorCellPattern = Regex("^:?-+:?$")
@@ -181,6 +232,8 @@ private val ListPreviewEmphasisPattern = Regex("(?:\\*|_)(.*?)\\1")
 private val ListPreviewWhitespacePattern = Regex("\\s+")
 private val PreviewLinkBlueLight = Color(0xFF765F82)
 private val PreviewLinkBlueDark = Color(0xFFC7B1CF)
+/** `==高亮==` 的默认底纹（用于纯文本化 / 预览等拿不到主题色的地方；界面渲染使用主题搜索高亮色）。 */
+private val DefaultMarkdownHighlightColor = Color(0xFFFFF59D)
 
 /** 预览页面「舒展阅读」式排版的尺寸常量。
  *
@@ -230,6 +283,8 @@ fun MarkdownPreview(
     onLinkClick: (String) -> Unit = {},
     onDoubleClickAt: (Int) -> Unit = {},
     initialSourceOffset: Int? = null,
+    // 页面身份（笔记 id / 导入种子）：用于把「打开即定位」限定为每个页面只执行一次。
+    initialScrollKey: Any? = null,
     onLongPress: () -> Unit = {},
     onClick: () -> Unit = {}
 ) {
@@ -264,6 +319,9 @@ fun MarkdownPreview(
         initialSourceOffset?.let { offset -> document.blocks.indexOfFirst { it.containsSourceOffset(offset) } }
             ?.takeIf { it >= 0 }
     }
+    // 「打开即定位到初始命中块」每个页面只做一次：编辑后文档变化会把块重新分组并重跑
+    // LaunchedEffect，若不设一次性闸门，返回预览时阅读位置会被再次拽回搜索命中的旧位置。
+    val initialScrollDone = remember(initialScrollKey) { mutableStateOf(false) }
     if (document.blocks.isEmpty()) {
         Text(
             text = "开始输入 Markdown…",
@@ -281,7 +339,9 @@ fun MarkdownPreview(
                     val blockRequester = remember { BringIntoViewRequester() }
                     if (index == initialBlockIndex) {
                         LaunchedEffect(blockRequester, initialBlockIndex) {
+                            if (initialScrollDone.value) return@LaunchedEffect
                             withFrameNanos { }
+                            initialScrollDone.value = true
                             blockRequester.bringIntoView()
                         }
                     }
@@ -380,6 +440,11 @@ private fun MarkdownBlockRenderer(
             onLongPress = onLongPress,
             onClick = onClick
         )
+        // 独立公式：结构化的 TeX 盒模型排版（分式上下堆叠、根号、上下标、矩阵等），
+        // 与正文搜索无关（blockSearchSegments 返回空，不参与正文命中高亮）。
+        is MarkdownBlock.Math -> MathBlockView(latex = block.content.text)
+        is MarkdownBlock.Image -> MarkdownImageCard(image = block, onLinkClick = onLinkClick)
+        is MarkdownBlock.InlineSvg -> MarkdownSvgImage(svg = block.svg, alt = block.alt.text)
         MarkdownBlock.Divider -> HorizontalDivider(
             modifier = Modifier.padding(vertical = 4.dp),
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
@@ -458,32 +523,48 @@ private fun MarkdownQuote(
     onLongPress: () -> Unit,
     onClick: () -> Unit
 ) {
-    // 引用：浅灰圆角卡片。给「版本信息 / 补充说明」一类内容一个安静的底色容器，
-    // 让引用在长文中更醒目、更好扫读。
+    // 引用：浅灰圆角卡片 + 左侧主题色引用条（随卡片高度拉伸）。嵌套引用（>>）逐级缩进并略降对比度，
+    // 引用内的空行（单独一个 ">"）作为段落间隔。
+    val barColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.62f),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.58f),
                 shape = RoundedCornerShape(CardCorner)
             )
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .drawBehind {
+                val barWidth = 3.dp.toPx()
+                drawRoundRect(
+                    color = barColor,
+                    topLeft = Offset(0f, 0f),
+                    size = Size(barWidth, size.height),
+                    cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+                )
+            }
+            .padding(start = 15.dp, end = 14.dp, top = 11.dp, bottom = 11.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         quote.lines.forEachIndexed { lineIndex, line ->
-            MarkdownInteractiveText(
-                source = line,
-                style = bodyStyle(),
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.92f),
-                enableTextSelection = enableTextSelection,
-                search = search?.segmentAt(lineIndex),
-                searchScrollRequester = search?.scrollRequester,
-                onLinkLongPress = onLinkLongPress,
-                onLinkClick = onLinkClick,
-                onDoubleClickAt = onDoubleClickAt,
-                onLongPress = onLongPress,
-                onClick = onClick
-            )
+            if (line.text.text.isEmpty()) {
+                Spacer(Modifier.height(4.dp))
+            } else {
+                val depth = line.depth.coerceIn(1, 4)
+                MarkdownInteractiveText(
+                    source = line.text,
+                    style = bodyStyle(),
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (depth == 1) 0.92f else 0.78f),
+                    modifier = Modifier.padding(start = ((depth - 1) * 12).dp),
+                    enableTextSelection = enableTextSelection,
+                    search = search?.segmentAt(lineIndex),
+                    searchScrollRequester = search?.scrollRequester,
+                    onLinkLongPress = onLinkLongPress,
+                    onLinkClick = onLinkClick,
+                    onDoubleClickAt = onDoubleClickAt,
+                    onLongPress = onLongPress,
+                    onClick = onClick
+                )
+            }
         }
     }
 }
@@ -505,12 +586,29 @@ private fun MarkdownList(
                 modifier = Modifier.fillMaxWidth().padding(start = (item.depth.coerceAtMost(5) * 20).dp),
                 verticalAlignment = Alignment.Top
             ) {
-                Text(
-                    text = item.marker,
-                    style = bodyStyle(),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.width(if (item.marker.lastOrNull() == '.') 30.dp else 20.dp)
-                )
+                val task = item.task
+                if (task != null) {
+                    // 任务清单：只读复选框字形，已勾选用主色
+                    Text(
+                        text = if (task) "☑" else "☐",
+                        style = bodyStyle(),
+                        color = if (task) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.width(24.dp)
+                    )
+                } else {
+                    // 有序列表序号宽度随位数增长（"10." 不再被固定 30dp 截断）
+                    val markerWidth = if (item.marker.lastOrNull() == '.') {
+                        (item.marker.length * 8 + 10).coerceIn(26, 46).dp
+                    } else {
+                        20.dp
+                    }
+                    Text(
+                        text = item.marker,
+                        style = bodyStyle(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.width(markerWidth)
+                    )
+                }
                 MarkdownInteractiveText(
                     source = item.text,
                     style = bodyStyle(),
@@ -525,6 +623,184 @@ private fun MarkdownList(
                     onClick = onClick
                 )
             }
+        }
+    }
+}
+
+/** 图片语法卡片：离线不加载网络图片，展示替代文字与链接地址，点击交给外部浏览器打开。 */
+@Composable
+private fun MarkdownImageCard(image: MarkdownBlock.Image, onLinkClick: (String) -> Unit) {
+    val title = image.alt.ifBlank { "图片" }
+    Surface(
+        modifier = Modifier.fillMaxWidth().clickable { onLinkClick(image.url) },
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        shape = RoundedCornerShape(CardCorner)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f),
+                shape = RoundedCornerShape(6.dp),
+                modifier = Modifier.size(34.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text("图", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = image.url,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text("›", fontSize = 22.sp, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f))
+        }
+    }
+}
+
+/** SVG 位图渲染的异步结果；失败时回退为提示文本。 */
+private sealed interface SvgRenderResult {
+    data class Success(
+        val bitmap: android.graphics.Bitmap,
+        /** 位图实际像素宽度（按密度渲染，宽高均受单边 2048px 上限约束）。 */
+        val renderedWidthPx: Int
+    ) : SvgRenderResult
+
+    data object Failure : SvgRenderResult
+}
+
+/**
+ * 已渲染 SVG 的进程内 LRU 缓存：同一张图在详情页进出、滚动重组时不必重复解析与光栅化。
+ * 同时限制条目数与总像素数（约 48MB），避免长笔记里多张大图把内存吃满。
+ */
+private object SvgRenderCache {
+    private const val MAX_ENTRIES = 8
+    private const val MAX_TOTAL_PIXELS = 12_000_000L
+
+    private data class Key(val svg: String, val density: Float)
+
+    private val entries = LinkedHashMap<Key, SvgRenderResult.Success>(16, 0.75f, true)
+
+    @Synchronized
+    fun get(svg: String, density: Float): SvgRenderResult.Success? = entries[Key(svg, density)]
+
+    @Synchronized
+    fun put(svg: String, density: Float, value: SvgRenderResult.Success) {
+        entries[Key(svg, density)] = value
+        // 访问顺序（accessOrder = true）下迭代器从头开始就是最久未使用的条目
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext()) {
+            val totalPixels = entries.values.sumOf { it.bitmap.width.toLong() * it.bitmap.height.toLong() }
+            if (entries.size <= MAX_ENTRIES && totalPixels <= MAX_TOTAL_PIXELS) break
+            iterator.next()
+            iterator.remove()
+        }
+    }
+}
+
+/**
+ * 解析并把 SVG 渲染成 ARGB_8888 位图；在 Default 调度器上调用，不触碰 Compose 状态。
+ *
+ * 修复（相对用户提供的 v2.23.0 实现）：
+ * - 旧实现只按宽度封顶（`min(宽 × 密度, 2048)`），极瘦高的 SVG（如 100×20000）会生成
+ *   2048 宽 × 40 万高的位图直接 OOM；现在宽、高同时受 2048px 单边上限约束；
+ * - `documentWidth/documentHeight` 可能是 NaN / Infinity（百分比尺寸等），先做有限性判断；
+ * - 渲染结果进入 [SvgRenderCache]，同一张图不重复渲染。
+ */
+private fun renderSvgToBitmap(svg: String, density: Float): SvgRenderResult {
+    return try {
+        val document = com.caverock.androidsvg.SVG.getFromString(svg)
+        val box = try { document.documentViewBox } catch (_: Exception) { null }
+        val logicalWidth = document.documentWidth.takeIf { it.isFinite() && it > 0f } ?: box?.width() ?: 0f
+        val logicalHeight = document.documentHeight.takeIf { it.isFinite() && it > 0f } ?: box?.height() ?: 0f
+        val densityFactor = if (density.isFinite() && density > 0f) density else 1f
+        if (logicalWidth <= 0f || logicalHeight <= 0f || !logicalWidth.isFinite() || !logicalHeight.isFinite()) {
+            SvgRenderResult.Failure
+        } else {
+            val maxSide = SvgSupport.MAX_SVG_RENDER_PIXELS.toFloat()
+            val scale = minOf(densityFactor, maxSide / logicalWidth, maxSide / logicalHeight)
+            if (!scale.isFinite() || scale <= 0f) {
+                SvgRenderResult.Failure
+            } else {
+                val targetWidth = (logicalWidth * scale).roundToInt().coerceIn(1, SvgSupport.MAX_SVG_RENDER_PIXELS)
+                val targetHeight = (logicalHeight * scale).roundToInt().coerceIn(1, SvgSupport.MAX_SVG_RENDER_PIXELS)
+                // 修复：AndroidSVG 1.4 的 renderToPicture 只有 (Int, Int) 重载，没有 (Float, Float)；
+                // 用户原实现传 Float 无法通过编译。
+                val picture = document.renderToPicture(targetWidth, targetHeight)
+                val bitmap = android.graphics.Bitmap.createBitmap(
+                    targetWidth, targetHeight, android.graphics.Bitmap.Config.ARGB_8888
+                )
+                android.graphics.Canvas(bitmap).drawPicture(picture)
+                SvgRenderResult.Success(bitmap, targetWidth)
+            }
+        }
+    } catch (_: Throwable) {
+        SvgRenderResult.Failure
+    }
+}
+
+/**
+ * 内联 SVG 渲染：
+ * 解码与安全校验已在解析层完成（[SvgSupport]），这里只负责异步位图渲染与占位展示。
+ * 命中 [SvgRenderCache] 时同步出图（无闪烁）；渲染失败显示 alt 文案，不抛异常、不中断预览。
+ */
+@Composable
+private fun MarkdownSvgImage(
+    svg: String,
+    alt: String,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current.density
+    var result by remember(svg, density) { mutableStateOf<SvgRenderResult?>(SvgRenderCache.get(svg, density)) }
+    LaunchedEffect(svg, density) {
+        if (result == null) {
+            val rendered = withContext(Dispatchers.Default) { renderSvgToBitmap(svg, density) }
+            if (rendered is SvgRenderResult.Success) SvgRenderCache.put(svg, density, rendered)
+            result = rendered
+        }
+    }
+    when (val current = result) {
+        null -> Box(
+            modifier = modifier
+                .fillMaxWidth()
+                .height(96.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+        }
+        is SvgRenderResult.Failure -> Text(
+            text = if (alt.isNotBlank()) "无法渲染的 SVG：$alt" else "无法渲染的 SVG",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp)
+        )
+        is SvgRenderResult.Success -> BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+            val displayDensity = LocalDensity.current
+            val containerMaxPx = with(displayDensity) { maxWidth.toPx() }.roundToInt().coerceAtLeast(1)
+            val displayPx = current.renderedWidthPx.coerceIn(1, containerMaxPx)
+            Image(
+                bitmap = current.bitmap.asImageBitmap(),
+                contentDescription = alt.ifBlank { "SVG 图片" },
+                contentScale = ContentScale.FillWidth,
+                modifier = Modifier
+                    .width(with(displayDensity) { displayPx.toDp() })
+                    .clip(RoundedCornerShape(6.dp))
+            )
         }
     }
 }
@@ -637,8 +913,14 @@ private fun MarkdownTable(
     val textMeasurer = androidx.compose.ui.text.rememberTextMeasurer()
     // 单元格样式在表格级只构造一次、逐格复用：此前每格都调用 bodyStyle().copy(...)，
     // N 格 × 每次重组就是 N 次 TextStyle 分配。命名与 bodyStyle() 函数区分，避免遮蔽。
-    val tableCellStyle = bodyStyle().copy(fontSize = 16.sp, lineHeight = 27.sp)
-    val tableHeaderStyle = tableCellStyle.copy(fontWeight = FontWeight.SemiBold)
+    // 两份样式同样用 remember 缓存（旧实现注释写着「只构造一次」，实际每次重组都在 copy）。
+    val tableBaseStyle = bodyStyle()
+    val tableCellStyle = remember(tableBaseStyle) {
+        tableBaseStyle.copy(fontSize = 16.sp, lineHeight = 27.sp)
+    }
+    val tableHeaderStyle = remember(tableCellStyle) {
+        tableCellStyle.copy(fontWeight = FontWeight.SemiBold)
+    }
     val density = androidx.compose.ui.platform.LocalDensity.current
     val columnWidths = remember(header, rows, tableCellStyle, tableHeaderStyle, density) {
         List(columnCount) { columnIndex ->
@@ -902,12 +1184,13 @@ private fun MarkdownInteractiveText(
     onClick: () -> Unit
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
-    val inline = remember(source, linkColor, parseFormatting) {
-        if (parseFormatting) parseMarkdownInline(source, linkColor) else rawInlineContent(source)
+    // 正文搜索高亮：在展示文本上叠加命中背景色；当前命中使用更醒目的强调色。
+    // ==高亮== 的底纹复用同一套配色（普通命中色），在深浅主题下都清晰可读。
+    val highlightColors = searchHighlightColors()
+    val inline = remember(source, linkColor, parseFormatting, highlightColors) {
+        if (parseFormatting) parseMarkdownInline(source, linkColor, highlightColors.first) else rawInlineContent(source)
     }
     val textLayout = remember(source, inline.text) { AtomicReference<TextLayoutResult?>(null) }
-    // 正文搜索高亮：在展示文本上叠加命中背景色；当前命中使用更醒目的强调色。
-    val highlightColors = searchHighlightColors()
     val activeRange = search?.activeRange
     val annotatedText = if (search == null || search.ranges.isEmpty()) {
         inline.text
@@ -1042,14 +1325,80 @@ internal object MarkdownParser {
                     index++
                 }
                 if (index < lines.size) index++
-                blocks += MarkdownBlock.Code(language, sourceTextOf(codeLines), blockStart)
+                val content = sourceTextOf(codeLines)
+                if (MathNotation.isMathFenceLanguage(language)) {
+                    // ```math / ```latex / ```tex / ```katex 围栏：按独立公式排版
+                    if (!content.text.isBlank()) blocks += MarkdownBlock.Math(content)
+                } else {
+                    blocks += MarkdownBlock.Code(language, content, blockStart)
+                }
+                continue
+            }
+            // $$…$$ 与 \[…\] 独立公式块（可跨多行）：必须在段落 / 标题等块级规则之前判断
+            val displayMath = readDisplayMathBlock(lines, index)
+            if (displayMath != null) {
+                blocks += MarkdownBlock.Math(displayMath.first)
+                index = displayMath.second
+                continue
+            }
+            // 内联 SVG 图片：`![alt](data:image/svg+xml,...)` 独占整行（合并自用户的图片渲染实现）
+            val svgImageMatch = SvgSupport.SvgImageLinePattern.matchEntire(line.text)
+            if (svgImageMatch != null) {
+                val altRange = svgImageMatch.groups[1]?.range
+                // 修复：旧实现对 alt 用 asSourceText(altRange.first)，会把 "](data:…)" 一起截进来；
+                // 这里只取 alt 捕获组本身的范围。
+                val alt = if (altRange != null && altRange.first <= altRange.last) {
+                    line.sliceAsSourceText(altRange.first, altRange.last + 1)
+                } else {
+                    SourceText("", IntArray(0))
+                }
+                when (val result = SvgSupport.parseSvgImageUri(svgImageMatch.groupValues[2], alt.text)) {
+                    is SvgParseResult.Success -> blocks += MarkdownBlock.InlineSvg(result.svg, alt, line.startOffset)
+                    // 校验失败（超限 / 缺根元素 / 含 script / 编码损坏）按普通段落展示原文，便于用户修正
+                    is SvgParseResult.Invalid -> blocks += MarkdownBlock.Paragraph(line.asSourceText())
+                }
+                index++
+                continue
+            }
+            // 原文粘贴的 `<svg>…</svg>` 块；未闭合时不打断段落逻辑（按普通段落处理）
+            if (SvgSupport.RawSvgStartPattern.containsMatchIn(line.text)) {
+                val endIndex = SvgSupport.rawSvgEndLine({ lines[it].text }, index, lines.size)
+                if (endIndex != null) {
+                    val svgText = (index..endIndex).joinToString("\n") { lines[it].text }
+                    when (val result = SvgSupport.validateSvg(svgText, "")) {
+                        is SvgParseResult.Success ->
+                            blocks += MarkdownBlock.InlineSvg(result.svg, SourceText("", IntArray(0)), line.startOffset)
+                        is SvgParseResult.Invalid ->
+                            blocks += MarkdownBlock.Paragraph(sourceTextOf(lines.subList(index, endIndex + 1)))
+                    }
+                    index = endIndex + 1
+                    continue
+                }
+            }
+            // 独占一行的图片 ![alt](url)：独立成块，显示为图片链接卡片
+            val standaloneImage = parseStandaloneImageLine(line.text)
+            if (standaloneImage != null) {
+                blocks += MarkdownBlock.Image(standaloneImage.alt, standaloneImage.url, line.startOffset)
+                index++
                 continue
             }
             val heading = MarkdownHeadingPattern.matchEntire(line.text)
             if (heading != null) {
                 val contentRange = heading.groups[2]?.range
                 val contentStart = contentRange?.first ?: line.text.length
-                blocks += MarkdownBlock.Heading(heading.groupValues[1].length, line.asSourceText(contentStart))
+                val rawContent = heading.groupValues[2]
+                // 去掉 ATX 标题尾部可选的闭合 #（"## 标题 ##" → "标题"）
+                val keepLength = headingContentLength(rawContent)
+                val headingText = if (keepLength == rawContent.length) {
+                    line.asSourceText(contentStart)
+                } else {
+                    SourceLine(
+                        line.text.substring(contentStart, contentStart + keepLength),
+                        line.startOffset + contentStart,
+                        line.startOffset + contentStart + keepLength
+                    ).asSourceText(0)
+                }
+                blocks += MarkdownBlock.Heading(heading.groupValues[1].length, headingText)
                 index++
                 continue
             }
@@ -1071,10 +1420,19 @@ internal object MarkdownParser {
                 continue
             }
             if (line.text.trimStart().startsWith(">")) {
-                val quoteLines = mutableListOf<SourceText>()
+                val quoteLines = mutableListOf<QuoteLine>()
                 while (index < lines.size) {
-                    val quoteMatch = QuotePrefixPattern.find(lines[index].text) ?: break
-                    quoteLines += lines[index].asSourceText(quoteMatch.range.last + 1)
+                    val firstMatch = QuotePrefixPattern.find(lines[index].text) ?: break
+                    var depth = 1
+                    var textStart = firstMatch.range.last + 1
+                    // 继续剥离连续的 "> " 前缀得到嵌套深度（">>"、"> >" 都算 2 层）
+                    while (true) {
+                        val remainder = lines[index].text.substring(textStart)
+                        val nested = QuotePrefixPattern.find(remainder) ?: break
+                        depth++
+                        textStart += nested.range.last + 1
+                    }
+                    quoteLines += QuoteLine(depth = depth.coerceAtMost(4), text = lines[index].asSourceText(textStart))
                     index++
                 }
                 blocks += MarkdownBlock.Quote(quoteLines)
@@ -1087,10 +1445,15 @@ internal object MarkdownParser {
                     val contentRange = listMatch.groups[3]?.range
                     val contentStart = contentRange?.first ?: lines[index].text.length
                     val rawMarker = listMatch.groupValues[2]
+                    val isOrdered = rawMarker.endsWith('.')
+                    // 无序列表条目若以 [ ] / [x] / [X] 开头则是任务清单：只显示复选框，正文去掉标记
+                    val taskMarker = if (isOrdered) null else parseTaskListMarker(listMatch.groupValues[3])
+                    val textStart = contentStart + (taskMarker?.contentOffset ?: 0)
                     items += MarkdownListItem(
-                        marker = if (rawMarker.endsWith('.')) rawMarker else "•",
+                        marker = if (isOrdered) rawMarker else "•",
                         depth = (listMatch.groupValues[1].length / 2).coerceAtMost(5),
-                        text = lines[index].asSourceText(contentStart)
+                        text = lines[index].asSourceText(textStart),
+                        task = taskMarker?.checked
                     )
                     index++
                 }
@@ -1099,12 +1462,22 @@ internal object MarkdownParser {
             }
 
             val paragraphLines = mutableListOf<SourceLine>()
-            while (index < lines.size && !lines[index].text.isBlank() && !startsSpecialBlock(lines, index)) {
+            // 段落收集：遇到空行 / 其它块起始 / Setext 下划线（且已有段落文本）时结束
+            while (index < lines.size && !lines[index].text.isBlank() && !startsSpecialBlock(lines, index) &&
+                (paragraphLines.isEmpty() || setextHeadingLevel(lines[index].text) == 0)
+            ) {
                 paragraphLines += lines[index]
                 index++
             }
             if (paragraphLines.isNotEmpty()) {
-                blocks += MarkdownBlock.Paragraph(sourceTextOf(paragraphLines))
+                // Setext 标题：段落文本 + 紧跟的 ===（一级）或 ---（二级）下划线
+                val setextLevel = if (index < lines.size) setextHeadingLevel(lines[index].text) else 0
+                if (setextLevel != 0) {
+                    index++
+                    blocks += MarkdownBlock.Heading(setextLevel, sourceTextOf(paragraphLines))
+                } else {
+                    blocks += MarkdownBlock.Paragraph(sourceTextOf(paragraphLines))
+                }
             } else {
                 // 防御性推进，避免输入不完整的 Markdown 导致解析循环停滞。
                 blocks += MarkdownBlock.Paragraph(line.asSourceText())
@@ -1156,6 +1529,71 @@ private fun isFence(text: String): Boolean {
     return trimmed.startsWith("```") || trimmed.startsWith("~~~")
 }
 
+/**
+ * 读取从 [startIndex] 行开始的独立公式块（$$…$$ 或 \[…\]），返回公式源码与下一行下标；
+ * 不是独立公式（没有成对闭合符、内容为空）时返回 null，交给段落规则按普通文本处理。
+ * 支持单行与跨行两种写法，最多向后扫描 400 行，避免未闭合的 `$$` 吞掉整篇笔记。
+ */
+private fun readDisplayMathBlock(lines: List<SourceLine>, startIndex: Int): Pair<SourceText, Int>? {
+    val first = lines[startIndex]
+    val trimmedStart = first.text.trimStart()
+    val open: String
+    val close: String
+    when {
+        trimmedStart.startsWith("$$") -> {
+            open = "$$"
+            close = "$$"
+        }
+        trimmedStart.startsWith("\\[") -> {
+            open = "\\["
+            close = "\\]"
+        }
+        else -> return null
+    }
+    if (trimmedStart == open + close) return null
+    val lead = first.text.length - trimmedStart.length
+    val contentStart = lead + open.length
+    val trimmedEnd = first.text.trimEnd()
+    // 单行：同一行以闭合符结尾（允许闭合符后还有空白）
+    if (trimmedEnd.endsWith(close) && trimmedEnd.length - close.length > contentStart) {
+        val end = trimmedEnd.length - close.length
+        val content = SourceLine(first.text.substring(contentStart, end), first.startOffset + contentStart, first.startOffset + end)
+        val text = sourceTextOf(listOf(content))
+        return if (text.text.isBlank()) null else text to (startIndex + 1)
+    }
+    val parts = mutableListOf<SourceLine>()
+    val firstRest = first.text.substring(contentStart)
+    if (firstRest.isNotBlank()) {
+        parts += SourceLine(firstRest, first.startOffset + contentStart, first.startOffset + contentStart + firstRest.length)
+    }
+    var cursor = startIndex + 1
+    var scanned = 0
+    var found = false
+    var nextIndex = startIndex + 1
+    while (cursor < lines.size && scanned < 400) {
+        val line = lines[cursor]
+        val lineTrimmedEnd = line.text.trimEnd()
+        if (lineTrimmedEnd.endsWith(close)) {
+            val closePos = lineTrimmedEnd.length - close.length
+            if (closePos > 0) {
+                val text = lineTrimmedEnd.substring(0, closePos)
+                if (text.isNotBlank()) {
+                    parts += SourceLine(text, line.startOffset, line.startOffset + text.length)
+                }
+            }
+            found = true
+            nextIndex = cursor + 1
+            break
+        }
+        parts += line
+        cursor++
+        scanned++
+    }
+    if (!found) return null
+    val text = sourceTextOf(parts)
+    return if (text.text.isBlank()) null else text to nextIndex
+}
+
 private fun isTableStart(lines: List<SourceLine>, index: Int): Boolean =
     index + 1 < lines.size && isTableRow(lines[index]) && parseTableAlignments(lines[index + 1]).isNotEmpty()
 
@@ -1164,6 +1602,11 @@ private fun isTableRow(line: SourceLine): Boolean = splitTableRow(line).size >= 
 private fun startsSpecialBlock(lines: List<SourceLine>, index: Int): Boolean {
     val text = lines[index].text
     return isFence(text) ||
+        MathNotation.isDisplayMathStart(text.trim()) ||
+        parseStandaloneImageLine(text) != null ||
+        // SVG 图片行与 `<svg` 起始行都打断段落收集；未闭合的 svg 块在主循环里按单行段落回退
+        SvgSupport.SvgImageLinePattern.matches(text) ||
+        SvgSupport.RawSvgStartPattern.containsMatchIn(text) ||
         MarkdownHeadingPattern.matches(text) ||
         MarkdownDividerPattern.matches(text) ||
         isTableStart(lines, index) ||
@@ -1239,7 +1682,11 @@ private fun rawInlineContent(source: SourceText): InlineContent = InlineContent(
 )
 
 /** 小型递归 tokenizer，支持常用嵌套强调、链接和转义，并输出显示字符到原文位置的映射。 */
-private fun parseMarkdownInline(source: SourceText, linkColor: Color): InlineContent {
+private fun parseMarkdownInline(
+    source: SourceText,
+    linkColor: Color,
+    highlightColor: Color = DefaultMarkdownHighlightColor
+): InlineContent {
     val value = source.text
     val builder = AnnotatedString.Builder()
     val sourceOffsets = mutableListOf<Int>()
@@ -1252,12 +1699,125 @@ private fun parseMarkdownInline(source: SourceText, linkColor: Color): InlineCon
     }
 
     fun appendRange(start: Int, endExclusive: Int) {
+        fun mathSpanStyle(style: MathTextStyle): SpanStyle = when (style) {
+            MathTextStyle.ITALIC -> SpanStyle(fontFamily = FontFamily.Serif, fontStyle = FontStyle.Italic)
+            MathTextStyle.UPRIGHT -> SpanStyle(fontFamily = FontFamily.Serif)
+            MathTextStyle.BOLD -> SpanStyle(fontFamily = FontFamily.Serif, fontWeight = FontWeight.Bold)
+            MathTextStyle.MONO -> SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.9f.em)
+            // \text{…}：沿用正文字体（中文走内置 Noto Sans SC）
+            MathTextStyle.TEXT -> SpanStyle()
+        }
+
+        // 行内公式：解析成 AST 后线性化为 Unicode 文本（分式 a/b、根式 √x、上下标 x² 等），
+        // 按 run 分别套用 Serif 斜体 / 正体，保持段落行高与断行不变。
+        fun appendMathSpan(latex: String, latexSourceStart: Int) {
+            val node = runCatching { MathLatexParser.parse(latex) }.getOrNull()
+            if (node == null) {
+                builder.append(latex)
+                repeat(latex.length) { sourceOffsets += source.sourceOffsetAt(latexSourceStart) }
+                return
+            }
+            val runs = MathLinearizer.toRuns(node)
+            runs.forEach { run ->
+                builder.pushStyle(mathSpanStyle(run.style))
+                builder.append(run.text)
+                builder.pop()
+                repeat(run.text.length) { sourceOffsets += source.sourceOffsetAt(latexSourceStart) }
+            }
+        }
+
         var cursor = start
         while (cursor < endExclusive) {
-            if (value[cursor] == '\\' && cursor + 1 < endExclusive && value[cursor + 1] in "\\`*_[]()|~") {
-                appendRaw(cursor + 1)
-                cursor += 2
-                continue
+            val current = value[cursor]
+            // LaTeX 行内分隔符 \( … \) 与 \[ … \]：必须先于通用反斜杠转义判断，
+            // 否则 "\(" 会被当成被转义的普通括号。
+            if (current == '\\' && cursor + 1 < endExclusive) {
+                val next = value[cursor + 1]
+                if (next == '(' || next == '[') {
+                    val closeToken = if (next == '(') "\\)" else "\\]"
+                    val closeIndex = value.indexOf(closeToken, cursor + 2)
+                    if (closeIndex > cursor + 2 && closeIndex < endExclusive) {
+                        val latex = value.substring(cursor + 2, closeIndex)
+                        if (latex.isNotBlank()) {
+                            appendMathSpan(latex, cursor + 2)
+                            cursor = closeIndex + 2
+                            continue
+                        }
+                    }
+                }
+                if (next in "\\`*_[]()|~$") {
+                    appendRaw(cursor + 1)
+                    cursor += 2
+                    continue
+                }
+            }
+            // 美元分隔符：$$…$$ 与收紧边界的 $…$（避免把价格写法当公式）
+            if (current == '$') {
+                if (cursor + 1 < endExclusive && value[cursor + 1] == '$') {
+                    val closeIndex = value.indexOf("$$", cursor + 2)
+                    if (closeIndex > cursor + 2 && closeIndex < endExclusive) {
+                        val latex = value.substring(cursor + 2, closeIndex)
+                        if (latex.isNotBlank()) {
+                            appendMathSpan(latex, cursor + 2)
+                            cursor = closeIndex + 2
+                            continue
+                        }
+                    }
+                } else if (MathNotation.canOpenInlineDollar(value, cursor, endExclusive)) {
+                    val closeIndex = MathNotation.findInlineDollarClose(value, cursor + 1, endExclusive)
+                    if (closeIndex > cursor + 1) {
+                        val latex = value.substring(cursor + 1, closeIndex)
+                        if (MathNotation.looksLikeMathContent(latex)) {
+                            appendMathSpan(latex, cursor + 1)
+                            cursor = closeIndex + 1
+                            continue
+                        }
+                    }
+                }
+            }
+            // 行内图片 ![alt](url)：按链接展示替代文字（空 alt 显示「图片」），点击打开原图地址
+            if (current == '!') {
+                val imageLink = MarkdownImagePattern.matchAt(value, cursor)
+                if (imageLink != null && imageLink.range.last < endExclusive) {
+                    val altRange = imageLink.groups[1]?.range
+                    val url = imageLink.groupValues[2]
+                    val displayStart = builder.length
+                    builder.pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                    if (altRange != null && altRange.first <= altRange.last) {
+                        appendRange(altRange.first, altRange.last + 1)
+                    } else {
+                        builder.append("图片")
+                        sourceOffsets += source.sourceOffsetAt(cursor)
+                    }
+                    builder.pop()
+                    links += InlineLink(displayStart, builder.length, url)
+                    cursor = imageLink.range.last + 1
+                    continue
+                }
+            }
+            // 尖括号：<u>下划线</u> 与 <https://…> 自动链接（其它 < 原样输出）
+            if (current == '<' && cursor + 1 < endExclusive) {
+                if (value.startsWith("<u>", cursor)) {
+                    val closeIndex = findUnderlineClose(value, cursor + 3, endExclusive)
+                    if (closeIndex > 0) {
+                        builder.pushStyle(SpanStyle(textDecoration = TextDecoration.Underline))
+                        appendRange(cursor + 3, closeIndex)
+                        builder.pop()
+                        cursor = closeIndex + 4
+                        continue
+                    }
+                }
+                val autolinkEnd = findAngleAutolinkEnd(value, cursor, endExclusive)
+                if (autolinkEnd > 0) {
+                    val url = value.substring(cursor + 1, autolinkEnd)
+                    val displayStart = builder.length
+                    builder.pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                    for (index in cursor + 1 until autolinkEnd) appendRaw(index)
+                    builder.pop()
+                    links += InlineLink(displayStart, builder.length, url)
+                    cursor = autolinkEnd + 1
+                    continue
+                }
             }
             val markdownLink = if (value[cursor] == '[') MarkdownLinkPattern.matchAt(value, cursor) else null
             if (markdownLink != null && markdownLink.range.last < endExclusive) {
@@ -1283,27 +1843,18 @@ private fun parseMarkdownInline(source: SourceText, linkColor: Color): InlineCon
                 cursor = url.range.last + 1
                 continue
             }
-            val mathDelimiter = if (value[cursor] == '$') {
-                if (cursor + 1 < endExclusive && value[cursor + 1] == '$') "$$" else "$"
-            } else null
-            val mathClosing = mathDelimiter?.let {
-                findClosingMathDelimiter(value, it, cursor + it.length, endExclusive)
-            }
-            if (mathDelimiter != null && mathClosing != null) {
-                val mathStart = cursor + mathDelimiter.length
-                val mathText = latexToDisplayText(value.substring(mathStart, mathClosing))
-                builder.pushStyle(
-                    SpanStyle(
-                        fontFamily = FontFamily.Serif,
-                        fontStyle = FontStyle.Italic,
-                        fontSize = 1.02f.em
-                    )
-                )
-                builder.append(mathText)
-                builder.pop()
-                repeat(mathText.length) { sourceOffsets += source.sourceOffsetAt(mathStart) }
-                cursor = mathClosing + mathDelimiter.length
-                continue
+            // 行内高亮 ==文本==：开标记后不能紧跟空白，闭标记前不能是空白（"a == b" 不触发）
+            if (current == '=' && cursor + 1 < endExclusive && value[cursor + 1] == '=' &&
+                cursor + 2 < endExclusive && !value[cursor + 2].isWhitespace()
+            ) {
+                val closeIndex = findHighlightClose(value, cursor + 2, endExclusive)
+                if (closeIndex > cursor + 2) {
+                    builder.pushStyle(SpanStyle(background = highlightColor))
+                    appendRange(cursor + 2, closeIndex)
+                    builder.pop()
+                    cursor = closeIndex + 2
+                    continue
+                }
             }
             val marker = inlineMarkerAt(value, cursor, endExclusive)
             val closing = marker?.let { findClosingMarker(value, it, cursor + it.length, endExclusive) }
@@ -1411,92 +1962,6 @@ private fun addCodeChipRect(
     )
 }
 
-/** 查找数学公式闭合符，避免把普通金额文本误当作公式。 */
-private fun findClosingMathDelimiter(value: String, delimiter: String, start: Int, endExclusive: Int): Int? {
-    var searchFrom = start
-    while (searchFrom < endExclusive) {
-        val closing = value.indexOf(delimiter, searchFrom)
-        if (closing < 0 || closing >= endExclusive) return null
-        if (closing > start && value[closing - 1] != '\\') return closing
-        searchFrom = closing + delimiter.length
-    }
-    return null
-}
-
-/** 离线数学公式降级渲染，不依赖网络字体或 WebView。 */
-private fun latexToDisplayText(source: String): String {
-    var value = source.trim()
-    mapOf("N" to "ℕ", "Z" to "ℤ", "Q" to "ℚ", "R" to "ℝ", "C" to "ℂ").forEach { (letter, symbol) ->
-        value = value.replace("\\mathbb{$letter}", symbol)
-    }
-    value = value
-        .replace("\\left", "")
-        .replace("\\right", "")
-        .replace("\\qquad", "    ")
-        .replace("\\quad", "  ")
-        .replace("\\,", " ")
-        .replace("\\;", " ")
-        .replace("\\!", "")
-        .replace("\\cdot", "·")
-        .replace("\\times", "×")
-        .replace("\\pm", "±")
-        .replace("\\leq", "≤")
-        .replace("\\geq", "≥")
-        .replace("\\neq", "≠")
-        .replace("\\infty", "∞")
-        .replace("\\notin", "∉")
-        .replace("\\in", "∈")
-        .replace("\\rightarrow", "→")
-        .replace("\\to", "→")
-        .replace("\\alpha", "α")
-        .replace("\\beta", "β")
-        .replace("\\gamma", "γ")
-        .replace("\\delta", "δ")
-        .replace("\\theta", "θ")
-        .replace("\\lambda", "λ")
-        .replace("\\mu", "μ")
-        .replace("\\pi", "π")
-        .replace("\\sigma", "σ")
-        .replace("\\phi", "φ")
-        .replace("\\omega", "ω")
-        .replace("\\sin", "sin")
-        .replace("\\cos", "cos")
-        .replace("\\tan", "tan")
-        .replace("\\log", "log")
-        .replace("\\ln", "ln")
-        .replace("\\exp", "exp")
-    value = Regex("\\\\frac\\{([^{}]+)\\}\\{([^{}]+)\\}").replace(value) { match ->
-        "(${match.groupValues[1]})/(${match.groupValues[2]})"
-    }
-    value = Regex("\\^\\{([^{}]+)\\}").replace(value) { match ->
-        match.groupValues[1].map(::toSuperscript).joinToString("")
-    }
-    value = Regex("_\\{([^{}]+)\\}").replace(value) { match ->
-        match.groupValues[1].map(::toSubscript).joinToString("")
-    }
-    value = Regex("\\^([0-9])").replace(value) { toSuperscript(it.groupValues[1][0]).toString() }
-    value = Regex("_([0-9])").replace(value) { toSubscript(it.groupValues[1][0]).toString() }
-    return Regex("(sin|cos|tan|log|ln|exp)(?=[α-ωΑ-Ωℤℕℚℝℂ])").replace(value) { match ->
-        "${match.groupValues[1]} "
-    }
-        .replace(Regex("\\s+"), " ")
-        .trim()
-}
-
-private fun toSuperscript(character: Char): Char = when (character) {
-    '0' -> '⁰'; '1' -> '¹'; '2' -> '²'; '3' -> '³'; '4' -> '⁴'
-    '5' -> '⁵'; '6' -> '⁶'; '7' -> '⁷'; '8' -> '⁸'; '9' -> '⁹'
-    '+' -> '⁺'; '-' -> '⁻'; '=' -> '⁼'; '(' -> '⁽'; ')' -> '⁾'
-    else -> character
-}
-
-private fun toSubscript(character: Char): Char = when (character) {
-    '0' -> '₀'; '1' -> '₁'; '2' -> '₂'; '3' -> '₃'; '4' -> '₄'
-    '5' -> '₅'; '6' -> '₆'; '7' -> '₇'; '8' -> '₈'; '9' -> '₉'
-    '+' -> '₊'; '-' -> '₋'; '=' -> '₌'; '(' -> '₍'; ')' -> '₎'
-    else -> character
-}
-
 private fun inlineMarkerAt(value: String, cursor: Int, endExclusive: Int): String? {
     val candidates = listOf("***", "___", "**", "__", "~~", "`", "*", "_")
     return candidates.firstOrNull { marker ->
@@ -1529,21 +1994,12 @@ internal fun markdownInlineDisplayText(markdown: String): String {
     return parseMarkdownInline(source, Color.Black).text.text
 }
 
-/** 纯文本笔记中若包含 LaTeX 数学区间，预览时也应使用 Markdown 渲染器。 */
-internal fun containsMathFormula(text: String): Boolean {
-    var searchFrom = 0
-    while (searchFrom < text.length) {
-        val start = text.indexOf('$', searchFrom)
-        if (start < 0) return false
-        val delimiter = if (start + 1 < text.length && text[start + 1] == '$') "$$" else "$"
-        val end = text.indexOf(delimiter, start + delimiter.length)
-        if (end > start + delimiter.length && text.substring(start + delimiter.length, end).contains('\\')) {
-            return true
-        }
-        searchFrom = if (end >= 0) end + delimiter.length else text.length
-    }
-    return false
-}
+/**
+ * 纯文本笔记中若包含公式（`$…$`、`$$…$$`、`\(…\)`、`\[…\]` 或 ```math 围栏），
+ * 预览时也应使用 Markdown 渲染器。识别规则见 [MathNotation]，单个 `$` 会收紧边界，
+ * 避免把「价格 $5，售价 $6」这类写法误判为公式。
+ */
+internal fun containsMathFormula(text: String): Boolean = MathNotation.containsMath(text)
 
 /** 详情页正文搜索：单个文本段上的命中信息。 */
 internal data class SegmentSearch(
@@ -1571,9 +2027,15 @@ internal data class MarkdownSearchIndex(
 internal fun blockSearchSegments(block: MarkdownBlock): List<SourceText> = when (block) {
     is MarkdownBlock.Heading -> listOf(block.text)
     is MarkdownBlock.Paragraph -> listOf(block.text)
-    is MarkdownBlock.Quote -> block.lines
+    is MarkdownBlock.Quote -> block.lines.map { it.text }
     is MarkdownBlock.ListBlock -> block.items.map { it.text }
     is MarkdownBlock.Code -> listOf(block.content)
+    // 公式块不参与正文搜索：命中区间基于「渲染后的展示文本」，而公式的展示文本是排版结果，
+    // 不是字符串；返回空段落后整块不产生命中，也不影响其它块的搜索计数。
+    is MarkdownBlock.Math -> emptyList()
+    is MarkdownBlock.Image -> emptyList()
+    // SVG 块只把 alt 段作为搜索展示文本，SVG 原文不进入搜索索引
+    is MarkdownBlock.InlineSvg -> listOf(block.alt)
     is MarkdownBlock.Table -> {
         val columnCount = block.header.size.coerceAtLeast(1)
         block.header + block.rows.map { row ->
@@ -1585,7 +2047,7 @@ internal fun blockSearchSegments(block: MarkdownBlock): List<SourceText> = when 
 
 /** 命中计算所基于的展示文本：代码块取原文，其余按行内 Markdown 渲染后的纯文本。 */
 internal fun blockSearchDisplayText(block: MarkdownBlock, segment: SourceText): String =
-    if (block is MarkdownBlock.Code) {
+    if (block is MarkdownBlock.Code || block is MarkdownBlock.Math || block is MarkdownBlock.Image) {
         segment.text
     } else {
         parseMarkdownInline(segment, Color.Black).text.text
@@ -1704,10 +2166,13 @@ fun linkifyPlainText(text: String, linkColor: Color): AnnotatedString = buildAnn
     append(text, cursor, text.length)
 }
 
-fun markdownToPlainText(markdown: String): String = markdown
+fun markdownToPlainText(markdown: String): String = SvgSupport.linearizeSvgImageLinesForPreview(
+    MathNotation.linearizeDisplayMathForPreview(markdown)
+)
     .lineSequence()
     .joinToString(" ") { line ->
-        line.replace(ListPreviewLinePrefixPattern, "")
+        // 任务清单先去掉 [ ] / [x] 标记，再按普通行清洗
+        stripTaskMarkerForPreview(line.replace(ListPreviewLinePrefixPattern, ""))
             .replace(MarkdownLinkPattern, "${'$'}1")
             .replace(PlainTextStrongPattern, "${'$'}1")
             .replace(ListPreviewStrikePattern, "${'$'}1")
@@ -1717,15 +2182,23 @@ fun markdownToPlainText(markdown: String): String = markdown
     .replace(ListPreviewWhitespacePattern, " ")
     .trim()
 
-fun markdownToListPreview(markdown: String): String = buildListPreview(markdown) { line ->
-    if (isMarkdownTableSeparatorLine(line)) {
-        // 表格分隔行（|---|---|、|:--:|--:|）只是语法标记，摘要里整行剔除。
-        ""
-    } else {
-        markdownInlineDisplayText(
-            markdownTableLineToPreview(line)
-            .replace(ListPreviewLinePrefixPattern, "")
-        )
+fun markdownToListPreview(markdown: String): String {
+    // 独立公式（$$…$$、\[…\]、```math）先线性化成 Unicode 文本，再逐行做行内清洗；
+    // 行内公式仍由行内解析器按 Unicode 线性化结果输出。公式块不参与列表摘要的表格 / 列表识别。
+    // SVG data URI 图片行替换为 alt 文字，避免摘要里露出长串 base64 / 百分号编码
+    val prepared = SvgSupport.linearizeSvgImageLinesForPreview(MathNotation.linearizeDisplayMathForPreview(markdown))
+    return buildListPreview(prepared) { line ->
+        if (isMarkdownTableSeparatorLine(line)) {
+            // 表格分隔行（|---|---|、|:--:|--:|）只是语法标记，摘要里整行剔除。
+            ""
+        } else {
+            markdownInlineDisplayText(
+                stripTaskMarkerForPreview(
+                    markdownTableLineToPreview(line)
+                        .replace(ListPreviewLinePrefixPattern, "")
+                )
+            )
+        }
     }
 }
 

@@ -74,9 +74,10 @@ class MarkdownTest {
 
     @Test
     fun inlineParser_rendersCommonOfflineMathSyntax() {
-        assertEquals("sin(α + 2kπ)=sin α", markdownInlineDisplayText("\u0024\\sin(\\alpha + 2k\\pi)=\\sin\\alpha\u0024"))
-        assertEquals("tan(-α)=-tan α", markdownInlineDisplayText("\u0024\\tan(-\\alpha)=-\\tan\\alpha\u0024"))
-        assertEquals("k∈ℤ", markdownInlineDisplayText("\u0024k\\in\\mathbb{Z}\u0024"))
+        // 新线性化器按 TeX 数学间距在运算符 / 关系符两侧留空格：sin(α + 2kπ) = sin α
+        assertEquals("sin(α + 2kπ) = sin α", markdownInlineDisplayText("\u0024\\sin(\\alpha + 2k\\pi)=\\sin\\alpha\u0024"))
+        assertEquals("tan(-α) = -tan α", markdownInlineDisplayText("\u0024\\tan(-\\alpha)=-\\tan\\alpha\u0024"))
+        assertEquals("k ∈ ℤ", markdownInlineDisplayText("\u0024k\\in\\mathbb{Z}\u0024"))
     }
 
     @Test
@@ -91,7 +92,7 @@ class MarkdownTest {
     fun markdownListPreview_rendersMathInsteadOfRawLatex() {
         val preview = markdownToListPreview("三角函数：\n\u0024\\sin(\\alpha + 2k\\pi)=\\sin\\alpha\u0024")
 
-        assertTrue(preview.contains("sin(α + 2kπ)=sin α"))
+        assertTrue(preview.contains("sin(α + 2kπ) = sin α"))
         assertTrue(!preview.contains("\\sin"))
     }
 
@@ -263,5 +264,170 @@ class MarkdownTest {
 
         assertEquals(0, index.totalMatches)
         assertTrue(index.blockSegments.all { segments -> segments.all { it.ranges.isEmpty() } })
+    }
+
+    // —— 公式识别与显示（v2.24.0）——
+
+    @Test
+    fun parser_treatsMultilineDisplayMathAsMathBlock() {
+        val document = MarkdownParser.parse("前文\n\n$$\nE = mc^2\n$$\n\n后文")
+
+        val math = document.blocks.filterIsInstance<MarkdownBlock.Math>().single()
+        assertEquals("E = mc^2", math.content.text)
+        assertEquals(3, document.blocks.size)
+    }
+
+    @Test
+    fun parser_treatsSingleLineAndBracketDisplayMathAsMathBlock() {
+        assertEquals(
+            "x^2",
+            MarkdownParser.parse("$$x^2$$").blocks.filterIsInstance<MarkdownBlock.Math>().single().content.text
+        )
+        assertEquals(
+            "a+b",
+            MarkdownParser.parse("\\[a+b\\]").blocks.filterIsInstance<MarkdownBlock.Math>().single().content.text
+        )
+    }
+
+    @Test
+    fun parser_treatsMathFenceAsMathBlockAndKeepsOtherFencesAsCode() {
+        val mathBlocks = MarkdownParser.parse("```math\n\\frac{1}{2}\n```").blocks
+        assertEquals(1, mathBlocks.size)
+        assertTrue(mathBlocks.single() is MarkdownBlock.Math)
+
+        val codeBlocks = MarkdownParser.parse("```kotlin\nval x = 1\n```").blocks
+        assertTrue(codeBlocks.single() is MarkdownBlock.Code)
+    }
+
+    @Test
+    fun parser_keepsUnclosedDisplayDelimiterAsText() {
+        val blocks = MarkdownParser.parse("$$\nx^2").blocks
+
+        assertTrue(blocks.none { it is MarkdownBlock.Math })
+        assertTrue(blocks.isNotEmpty())
+        assertTrue(blocks.filterIsInstance<MarkdownBlock.Paragraph>().any { it.text.text.contains("x^2") })
+    }
+
+    @Test
+    fun inlineMath_supportsLatexParenDelimitersAndDollarRules() {
+        assertEquals("x + 1", markdownInlineDisplayText("\\(x+1\\)"))
+        assertEquals("x²", markdownInlineDisplayText("\$x^2\$"))
+        // 价格写法与转义美元符号保持原样，不会被当成公式
+        assertEquals("价格 $5，售价 $6", markdownInlineDisplayText("价格 $5，售价 $6"))
+        assertEquals("价格 $5", markdownInlineDisplayText("价格 \\$5"))
+    }
+
+    @Test
+    fun listPreview_linearizesDisplayMathInsteadOfRawLatex() {
+        val preview = markdownToListPreview("$$\n\\frac{1}{2}\n$$")
+        assertTrue(preview, preview.contains("1/2"))
+        assertTrue(preview, !preview.contains("$"))
+        assertTrue(preview, !preview.contains("\\frac"))
+
+        val bracket = markdownToListPreview("\\[\\sum_{i=1}^n i\\]")
+        assertTrue(bracket, bracket.contains("∑ᵢ₌₁ⁿ"))
+    }
+
+    @Test
+    fun mathBlocks_areExcludedFromTextSearchIndex() {
+        val blocks = MarkdownParser.parse("正文关键词\n\n$$\nx^2\n$$\n\n另一个关键词").blocks
+
+        val index = computeMarkdownSearchIndex(blocks, query = "关键词", activeOrdinal = 0)
+
+        assertEquals(2, index.totalMatches)
+    }
+
+    // —— 文本格式增强（v2.25.0）——
+
+    @Test
+    fun parser_marksTaskListItemsAndKeepsTheirText() {
+        val items = MarkdownParser.parse("- [ ] 待办\n- [x] 已完成\n- 普通项").blocks
+            .filterIsInstance<MarkdownBlock.ListBlock>().single().items
+
+        assertEquals(3, items.size)
+        assertEquals(false, items[0].task)
+        assertEquals(true, items[1].task)
+        assertEquals(null, items[2].task)
+        assertEquals("待办", items[0].text.text)
+        assertEquals("已完成", items[1].text.text)
+        assertEquals("普通项", items[2].text.text)
+    }
+
+    @Test
+    fun parser_supportsSetextHeadings() {
+        val blocks = MarkdownParser.parse("一级标题\n===\n\n二级标题\n---").blocks
+        val headings = blocks.filterIsInstance<MarkdownBlock.Heading>()
+
+        assertEquals(listOf(1, 2), headings.map { it.level })
+        assertEquals(listOf("一级标题", "二级标题"), headings.map { it.text.text })
+        assertTrue(blocks.none { it is MarkdownBlock.Paragraph })
+    }
+
+    @Test
+    fun parser_trimsClosingHashesOfAtxHeadings() {
+        val heading = MarkdownParser.parse("## 小节标题 ##").blocks
+            .filterIsInstance<MarkdownBlock.Heading>().single()
+
+        assertEquals(2, heading.level)
+        assertEquals("小节标题", heading.text.text)
+    }
+
+    @Test
+    fun parser_keepsNestedQuoteDepthAndBlankQuoteLines() {
+        val quote = MarkdownParser.parse("> 第一层\n>> 第二层\n> > 也是第二层\n>\n> 新段落").blocks
+            .filterIsInstance<MarkdownBlock.Quote>().single()
+
+        assertEquals(listOf(1, 2, 2, 1, 1), quote.lines.map { it.depth })
+        assertEquals("第一层", quote.lines[0].text.text)
+        assertEquals("第二层", quote.lines[1].text.text)
+        assertEquals("也是第二层", quote.lines[2].text.text)
+        assertEquals("", quote.lines[3].text.text)
+        assertEquals("新段落", quote.lines[4].text.text)
+    }
+
+    @Test
+    fun parser_treatsStandaloneImageLineAsImageBlock() {
+        val document = MarkdownParser.parse("![架构图](https://example.com/a.png)\n\n正文")
+        val image = document.blocks.filterIsInstance<MarkdownBlock.Image>().single()
+
+        assertEquals("架构图", image.alt)
+        assertEquals("https://example.com/a.png", image.url)
+        assertEquals(2, document.blocks.size)
+    }
+
+    @Test
+    fun inlineText_supportsHighlightUnderlineAutolinkAndImage() {
+        assertEquals("重点内容", markdownInlineDisplayText("==重点内容=="))
+        assertEquals("下划线文字", markdownInlineDisplayText("<u>下划线文字</u>"))
+        assertEquals("https://example.com", markdownInlineDisplayText("<https://example.com>"))
+        assertEquals("图片说明", markdownInlineDisplayText("![图片说明](https://example.com/a.png)"))
+        assertEquals("图片", markdownInlineDisplayText("![](https://example.com/a.png)"))
+        // 带空格的等号比较不会被当成高亮
+        assertEquals("a == b 与 c == d", markdownInlineDisplayText("a == b 与 c == d"))
+    }
+
+    @Test
+    fun listPreview_stripsTaskMarkersAndImageSyntax() {
+        val preview = markdownToListPreview("- [x] 已完成的任务\n- [ ] 待办事项")
+
+        assertTrue(preview, preview.contains("已完成的任务"))
+        assertTrue(preview, preview.contains("待办事项"))
+        assertTrue(preview, !preview.contains("[x]"))
+        assertTrue(preview, !preview.contains("[ ]"))
+
+        // 独占一行的图片在摘要里显示替代文字（空 alt 显示「图片」），不再露出 Markdown 语法
+        val imagePreview = markdownToListPreview("![架构图](https://example.com/a.png)")
+        assertTrue(imagePreview, imagePreview.contains("架构图"))
+        assertTrue(imagePreview, !imagePreview.contains("!["))
+        assertEquals("图片", markdownToListPreview("![](https://example.com/a.png)"))
+    }
+
+    @Test
+    fun quoteLines_areIncludedInTextSearchSegments() {
+        val blocks = MarkdownParser.parse("> 关键词在引用里").blocks
+
+        val index = computeMarkdownSearchIndex(blocks, query = "关键词", activeOrdinal = 0)
+
+        assertEquals(1, index.totalMatches)
     }
 }

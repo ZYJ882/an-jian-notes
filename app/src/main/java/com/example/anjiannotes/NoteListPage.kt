@@ -2,6 +2,7 @@ package com.example.anjiannotes
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
@@ -73,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.anjiannotes.data.FolderEntity
 import com.example.anjiannotes.data.NoteEntity
+import com.example.anjiannotes.data.NoteFormatOverrideStore
 import com.example.anjiannotes.data.NoteListPositionStore
 import com.example.anjiannotes.data.findSearchMatch
 import com.example.anjiannotes.data.parseSearchTerms
@@ -83,7 +85,6 @@ import com.example.anjiannotes.ui.contentMaxWidth
 import com.example.anjiannotes.ui.contentWidthCap
 import com.example.anjiannotes.ui.drawerMaxWidth
 import com.example.anjiannotes.ui.listPaneWidth
-import com.example.anjiannotes.ui.looksLikeMarkdown
 import com.example.anjiannotes.ui.drawScrollbarThumb
 import com.example.anjiannotes.ui.scrollbarThumbGeometry
 import com.example.anjiannotes.ui.theme.motionSpec
@@ -122,6 +123,9 @@ internal fun NotesListPage(
     onBatchDelete: (Set<Long>) -> Unit,
     onBatchStar: (Set<Long>) -> Unit,
     onBatchTopPin: (Set<Long>, Boolean) -> Unit,
+    // 手动显示格式（详情页菜单切换）与它的变更版本号：列表摘要 / MD 角标与详情页同源。
+    formatOverrideStore: NoteFormatOverrideStore,
+    formatOverrideRevision: Int,
     rememberListPosition: Boolean = true,
     listPositionStore: NoteListPositionStore? = null,
     // Expanded 双栏：列表占左 pane（宽度由 listPaneWidth 按窗口尺寸类给出），
@@ -140,8 +144,11 @@ internal fun NotesListPage(
     val listPositionKey = remember(activeFolderId, globalSearch, showSearch) {
         if (globalSearch || showSearch) "global-search" else "folder-$activeFolderId"
     }
-    LaunchedEffect(listPositionKey, rememberListPosition, notes.size, listPositionStore) {
-        if (!rememberListPosition || listPositionStore == null || notes.isEmpty()) return@LaunchedEffect
+    // 只在「列表身份」变化（切收藏夹 / 进出搜索）时恢复一次位置。
+    // 旧实现把 notes.size 也放进 key：搜索每敲一个字结果数变化、删一条或新建一条，都会
+    // 重新读回上次保存的位置并 scrollToItem —— 用户正在滑动的列表会被莫名拽回去。
+    LaunchedEffect(listPositionKey, rememberListPosition, listPositionStore) {
+        if (!rememberListPosition || listPositionStore == null) return@LaunchedEffect
         val saved = listPositionStore.load(listPositionKey)
         withTimeoutOrNull(1200L) {
             snapshotFlow { noteListState.layoutInfo.totalItemsCount }.first { it > 0 }
@@ -183,6 +190,22 @@ internal fun NotesListPage(
     }
 
     BackHandler(enabled = selectionMode) { selectedNoteIds = emptySet() }
+
+    // 列表身份变化（切收藏夹 / 进出搜索）时退出批量选择：抽屉仍可经边缘手势在选中态打开，
+    // 切换后旧选中项已不在当前列表，保留会让顶栏计数与批量操作作用到不可见的笔记。
+    LaunchedEffect(listPositionKey) {
+        selectedNoteIds = emptySet()
+        pendingBatchDeleteIds = null
+    }
+    // 列表内容变化（双栏右侧删除笔记、恢复备份等）时剔除已不存在的选中 id，
+    // 保证「已选择 N 条」、全选按钮与批量操作始终对应当前可见列表。
+    LaunchedEffect(notes) {
+        if (selectedNoteIds.isNotEmpty()) {
+            val visibleIds = notes.mapTo(HashSet()) { it.id }
+            val retained = retainVisibleSelection(selectedNoteIds, visibleIds)
+            if (retained != selectedNoteIds) selectedNoteIds = retained
+        }
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -340,7 +363,12 @@ internal fun NotesListPage(
                     )
                 }
                 if (notes.isEmpty()) {
-                    EmptyNotes(query = query, onCreate = onNewNote)
+                    EmptyNotes(
+                        query = query,
+                        onCreate = onNewNote,
+                        // 无结果时给一个直接清空关键词的出口，省得再点开搜索栏手动删字。
+                        onClearSearch = { onSearchChange("") }
+                    )
                 } else {
                     Box(modifier = Modifier.fillMaxSize()) {
                         androidx.compose.foundation.lazy.LazyColumn(
@@ -374,8 +402,11 @@ internal fun NotesListPage(
                                     selected = note.id in selectedNoteIds || note.id == paneSelectedNoteId,
                                     selectionMode = selectionMode,
                                     searchTerms = searchTerms,
-                                    onOpen = {
-                                        if (selectionMode) toggleSelection(note.id) else onOpenNote(note, note.findSearchMatch(searchTerms)?.contentOffset)
+                                    formatOverrideStore = formatOverrideStore,
+                                    formatOverrideRevision = formatOverrideRevision,
+                                    // 命中位置直接由卡片把已算好的结果回传：点击时不再对正文重跑一遍搜索匹配。
+                                    onOpen = { contentOffset ->
+                                        if (selectionMode) toggleSelection(note.id) else onOpenNote(note, contentOffset)
                                     },
                                     onLongPress = { toggleSelection(note.id) },
                                     onToggleStar = { onToggleStar(note) },
@@ -451,7 +482,11 @@ internal fun NotesListPage(
 }
 
 @Composable
-internal fun EmptyNotes(query: String, onCreate: () -> Unit) {
+internal fun EmptyNotes(
+    query: String,
+    onCreate: () -> Unit,
+    onClearSearch: (() -> Unit)? = null
+) {
     // 空状态淡入：只走 alpha，不引入布局动画。
     // key 取 query.isBlank() 而非 query：搜索时每敲一字 query 都会变，
     // 用 query 作 key 会导致淡入反复重播（闪烁）；这里只在
@@ -478,6 +513,20 @@ internal fun EmptyNotes(query: String, onCreate: () -> Unit) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp)
                 ) {
+                    // 与抽屉头像同款的「笺」印记：空态不再是一块纯文字卡片，和整页的紫灰主色呼应。
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                        shape = CircleShape,
+                        modifier = Modifier.size(if (compact) 40.dp else 48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                if (query.isBlank()) "笺" else "⌕",
+                                style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                     Text(
                         if (query.isBlank()) "从一条笔记开始" else "没有匹配的笔记",
                         style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
@@ -488,7 +537,11 @@ internal fun EmptyNotes(query: String, onCreate: () -> Unit) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    if (query.isBlank()) TextButton(onClick = onCreate) { Text("写下第一条") }
+                    if (query.isBlank()) {
+                        TextButton(onClick = onCreate) { Text("写下第一条") }
+                    } else if (onClearSearch != null) {
+                        TextButton(onClick = onClearSearch) { Text("清除搜索") }
+                    }
                 }
             }
         }
@@ -518,6 +571,20 @@ internal fun DetailPaneEmptyState(onCreate: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp)
             ) {
+                // 与列表空态同款的「笺」圆形印记：两处空状态视觉语言一致，右侧 pane 不再只有文字。
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
+                    shape = CircleShape,
+                    modifier = Modifier.size(if (compact) 40.dp else 48.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            "笺",
+                            style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
                 Text(
                     "选择左侧笔记开始阅读",
                     style = if (compact) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge,
@@ -622,6 +689,14 @@ internal fun DraggableNoteListScrollbar(
 }
 
 
+/** 只保留仍在当前列表中的选中 id；列表缩小后避免「已选择 N 条」与批量操作指向已不存在的笔记。 */
+internal fun retainVisibleSelection(selectedNoteIds: Set<Long>, visibleNoteIds: Set<Long>): Set<Long> =
+    if (selectedNoteIds.isEmpty()) {
+        selectedNoteIds
+    } else {
+        selectedNoteIds.filterTo(LinkedHashSet()) { it in visibleNoteIds }
+    }
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun NoteCard(
@@ -629,7 +704,9 @@ internal fun NoteCard(
     selected: Boolean,
     selectionMode: Boolean,
     searchTerms: List<String>,
-    onOpen: () -> Unit,
+    formatOverrideStore: NoteFormatOverrideStore,
+    formatOverrideRevision: Int,
+    onOpen: (Int?) -> Unit,
     onLongPress: () -> Unit,
     onToggleStar: () -> Unit,
     onToggleTopPin: () -> Unit,
@@ -637,24 +714,43 @@ internal fun NoteCard(
 ) {
     val compact = rememberIsWatchWindow()
     val searchMatch = remember(note.id, note.updatedAt, searchTerms) { note.findSearchMatch(searchTerms) }
-    val summary = remember(note.id, note.updatedAt, note.isMarkdown, searchMatch) {
-        searchMatch?.snippet?.ifBlank { NoteListPreviewCache.get(note) } ?: NoteListPreviewCache.get(note)
+    // 手动显示格式：与详情页打开时读的是同一份偏好；版本号变化时重读，切换后列表立即跟随。
+    val formatOverride = remember(note.id, note.updatedAt, formatOverrideRevision) {
+        formatOverrideStore.load(note.id)
+    }
+    val summary = remember(note.id, note.updatedAt, searchMatch, formatOverride) {
+        searchMatch?.snippet?.takeIf { it.isNotBlank() } ?: NoteListPreviewCache.get(note, formatOverride)
+    }
+    // 卡片左下的「MD」角标：与摘要共用同一次格式识别结果，且服从手动「纯文本 / Markdown」选择。
+    val usesMarkdown = remember(note.id, note.updatedAt, formatOverride) {
+        NoteListPreviewCache.usesMarkdown(note, formatOverride)
     }
     val formattedDate = remember(note.updatedAt) { formatDate(note.updatedAt) }
+    // 选中态（批量选择 / 双栏当前阅读项）用颜色过渡而不是瞬切：只动颜色，不触发重新测量。
+    val motion = motionSpec()
+    val cardShape = remember { RoundedCornerShape(12.dp) }
+    val containerColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f)
+        else MaterialTheme.colorScheme.surface,
+        animationSpec = tween(motion.fast, easing = motion.easing),
+        label = "note-card-container"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.58f)
+        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.12f),
+        animationSpec = tween(motion.fast, easing = motion.easing),
+        label = "note-card-border"
+    )
     Card(
         modifier = modifier
             .fillMaxWidth()
-            .combinedClickable(onClick = onOpen, onLongClick = onLongPress),
-        shape = RoundedCornerShape(6.dp),
+            .combinedClickable(onClick = { onOpen(searchMatch?.contentOffset) }, onLongClick = onLongPress),
+        shape = cardShape,
         colors = CardDefaults.cardColors(
-            containerColor = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.52f) else MaterialTheme.colorScheme.surface,
+            containerColor = containerColor,
             contentColor = MaterialTheme.colorScheme.onSurface
         ),
-        border = BorderStroke(
-            1.dp,
-            if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.58f)
-            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.12f)
-        ),
+        border = BorderStroke(1.dp, borderColor),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
         Column(
@@ -690,8 +786,8 @@ internal fun NoteCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                     modifier = Modifier.weight(1f)
                 )
-                if (note.isMarkdown || looksLikeMarkdown(note.content)) {
-                    Text("MD", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.66f), modifier = Modifier.padding(end = 12.dp))
+                if (usesMarkdown) {
+                    Text("MD", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.66f), modifier = Modifier.padding(end = 10.dp))
                 }
                 if (selectionMode) {
                     Text(
@@ -701,33 +797,42 @@ internal fun NoteCard(
                         modifier = Modifier.padding(6.dp)
                     )
                 } else {
-                    Text(
-                        text = if (note.isTopPinned) "↑ 置顶" else "↑",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = if (note.isTopPinned) FontWeight.SemiBold else FontWeight.Normal,
-                        color = if (note.isTopPinned) MaterialTheme.colorScheme.primary
-                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                    // 两个行内按钮都撑到 40dp 的可点区域：原来只有字形大小（约 30dp 高、
+                    // 20dp 宽），手指稍偏就点空或误触卡片。可见字形与底色保持不变。
+                    Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
                             .background(
                                 if (note.isTopPinned) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
                                 else Color.Transparent
                             )
                             .clickable(onClick = onToggleTopPin)
-                            .padding(
-                                horizontal = if (note.isTopPinned) 9.dp else 7.dp,
-                                vertical = 5.dp
-                            )
-                    )
-                    Text(
-                        if (note.isPinned) "★" else "☆",
-                        fontSize = 22.sp,
-                        color = if (note.isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                            .padding(horizontal = if (note.isTopPinned) 10.dp else 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (note.isTopPinned) "↑ 置顶" else "↑",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (note.isTopPinned) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (note.isTopPinned) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                        )
+                    }
+                    Spacer(Modifier.width(2.dp))
+                    Box(
                         modifier = Modifier
+                            .size(40.dp)
                             .clip(CircleShape)
-                            .clickable(onClick = onToggleStar)
-                            .padding(horizontal = 7.dp, vertical = 5.dp)
-                    )
+                            .clickable(onClick = onToggleStar),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            if (note.isPinned) "★" else "☆",
+                            fontSize = 22.sp,
+                            color = if (note.isPinned) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
+                        )
+                    }
                 }
             }
         }

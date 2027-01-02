@@ -70,6 +70,7 @@ private val AnJianShapes = Shapes(
     extraLarge = RoundedCornerShape(24.dp)
 )
 
+@Suppress("DEPRECATION") // statusBarColor / navigationBarColor 仍按 targetSdk 35 的兼容路径设置，保留原行为
 @Composable
 fun AnJianTheme(
     appearanceMode: AppearanceMode = AppearanceMode.SYSTEM,

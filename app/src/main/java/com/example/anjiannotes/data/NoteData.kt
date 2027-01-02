@@ -86,6 +86,26 @@ internal fun parseSearchTerms(query: String): List<String> =
     query.trim().split(SearchTermSplitPattern)
         .filter(String::isNotBlank)
 
+/**
+ * 转义 LIKE 通配符：`%`、`_` 与转义符 `\` 本身。
+ *
+ * 旧实现把关键词原样拼进 `LIKE '%' || :query || '%'`：搜 `%` 会命中全部笔记，
+ * 搜 `_` 会把任意一个字当作通配。这里把三个字符逐个加上 `\`，配合 SQL 里的
+ * `ESCAPE '\'` 后，搜索一律按字面匹配。
+ */
+internal fun escapeLikePattern(value: String): String {
+    if (value.none { it == '\\' || it == '%' || it == '_' }) return value
+    val builder = StringBuilder(value.length + 8)
+    value.forEach { character ->
+        when (character) {
+            '\\' -> builder.append("\\\\")
+            '%', '_' -> builder.append('\\').append(character)
+            else -> builder.append(character)
+        }
+    }
+    return builder.toString()
+}
+
 /** 每个关键词可出现在标题或正文中；所有关键词都命中才保留该笔记。 */
 internal fun NoteEntity.matchesSearchTerms(terms: List<String>): Boolean =
     terms.all { term ->
@@ -134,6 +154,46 @@ internal fun searchSnippet(content: String, matchOffset: Int, maxLength: Int = 9
     return prefix + content.substring(start, end).replace(SearchWhitespacePattern, " ").trim() + suffix
 }
 
+/**
+ * 收藏夹展示顺序：sortOrder → createdAt → id 三层兜底。
+ * sortOrder 相同（同毫秒创建 / 历史重复值）时旧实现只比较到 createdAt，仍相同则顺序不确定。
+ */
+internal val FolderDisplayOrder: Comparator<FolderEntity> =
+    compareBy({ it.sortOrder }, { it.createdAt }, { it.id })
+
+/**
+ * 新建收藏夹的 sortOrder：取「当前最大 sortOrder + 1」与当前时间的较大者。
+ * 不变式：结果严格大于任何已有项的 sortOrder（除非已达 Long 上限），新收藏夹永远排在最后。
+ */
+internal fun nextFolderSortOrder(existing: List<FolderEntity>, now: Long): Long {
+    val maxSortOrder = existing.maxOfOrNull { it.sortOrder } ?: 0L
+    return if (maxSortOrder >= Long.MAX_VALUE - 1) Long.MAX_VALUE else maxOf(now, maxSortOrder + 1)
+}
+
+/**
+ * 把 [folderId] 上移（offset = -1）或下移（offset = +1）后的完整顺序；越界或找不到返回 null。
+ * 只负责「顺序」，写回 sortOrder 由仓库层在同一事务里完成。
+ */
+internal fun reorderedFolders(existing: List<FolderEntity>, folderId: Long, offset: Int): List<FolderEntity>? {
+    val sorted = existing.sortedWith(FolderDisplayOrder)
+    val index = sorted.indexOfFirst { it.id == folderId }
+    val neighborIndex = index + offset
+    if (index < 0 || neighborIndex !in sorted.indices) return null
+    return sorted.toMutableList().apply { add(neighborIndex, removeAt(index)) }
+}
+
+/**
+ * 把 [folderId] 移到最前后的完整顺序；已是最前或找不到返回 null。
+ * 与 [reorderedFolders] 一样只负责顺序，仓库层按返回顺序重排为 0..n-1 写回——
+ * 旧实现用「最小值 - 1」写回，最小 sortOrder 重复时（历史数据/同毫秒创建）置顶不生效。
+ */
+internal fun movedFolderToFront(existing: List<FolderEntity>, folderId: Long): List<FolderEntity>? {
+    val sorted = existing.sortedWith(FolderDisplayOrder)
+    val index = sorted.indexOfFirst { it.id == folderId }
+    if (index <= 0) return null
+    return sorted.toMutableList().apply { add(0, removeAt(index)) }
+}
+
 @Dao
 interface NoteDao {
     @Query(
@@ -145,8 +205,8 @@ interface NoteDao {
             OR (:showStarred = 0 AND :showAll = 0 AND folderId = :folderId)
         )
           AND (:query = ''
-            OR title LIKE '%' || :query || '%'
-            OR content LIKE '%' || :query || '%')
+            OR title LIKE '%' || :query || '%' ESCAPE '\'
+            OR content LIKE '%' || :query || '%' ESCAPE '\')
         ORDER BY isTopPinned DESC,
             CASE WHEN :sortByOpen = 1 AND lastOpenedAt > 0 THEN 0 ELSE 1 END,
             CASE WHEN :sortByOpen = 1 AND lastOpenedAt > 0 THEN -lastOpenedAt ELSE -updatedAt END
@@ -172,8 +232,19 @@ interface NoteDao {
     @Query("UPDATE notes SET isPinned = 1 WHERE id IN (:ids)")
     suspend fun starByIds(ids: List<Long>): Int
 
+    /** 单条星标切换只改这一列：不再整行重写，避免覆盖同一条笔记尚未落盘的正文编辑。 */
+    @Query("UPDATE notes SET isPinned = :isPinned WHERE id = :id")
+    suspend fun setPinnedById(id: Long, isPinned: Boolean): Int
+
     @Query("UPDATE notes SET isTopPinned = :isTopPinned WHERE id IN (:ids)")
     suspend fun setTopPinnedByIds(ids: List<Long>, isTopPinned: Boolean): Int
+
+    /** 单条置顶只改这一列，语义同 [setPinnedById]。 */
+    @Query("UPDATE notes SET isTopPinned = :isTopPinned WHERE id = :id")
+    suspend fun setTopPinnedForNote(id: Long, isTopPinned: Boolean): Int
+
+    @Query("SELECT id FROM notes WHERE folderId = :folderId")
+    suspend fun idsByFolder(folderId: Long): List<Long>
 
     @Query("DELETE FROM notes WHERE folderId = :folderId")
     suspend fun deleteByFolderId(folderId: Long): Int
@@ -296,7 +367,8 @@ class NotesRepository(
     fun observeNotes(query: String, folderId: Long, sortByOpen: Boolean): Flow<List<NoteEntity>> {
         val terms = parseSearchTerms(query)
         return noteDao.observeNotes(
-            query = terms.firstOrNull().orEmpty(),
+            // SQLite 的 LIKE 会把 % 与 _ 当通配符：先转义再传入，单个关键词也按字面匹配。
+            query = escapeLikePattern(terms.firstOrNull().orEmpty()),
             folderId = folderId,
             showStarred = folderId == STARRED_FOLDER_ID,
             showAll = folderId == ALL_FOLDERS_ID,
@@ -320,26 +392,32 @@ class NotesRepository(
         folderDao.renameById(folderId, cleanedName)
     }
 
-    /** 置顶收藏夹：将其 sortOrder 提到当前最小值之前；已是最前时保持不变。 */
+    /** 置顶收藏夹：按展示顺序移到最前，并把整组顺序重排为 0..n-1（与上移/下移同一写回方式）。 */
     suspend fun moveFolderToTop(folderId: Long) {
         require(folderId != STARRED_FOLDER_ID) { "该收藏夹不可排序" }
-        val folders = folderDao.getAll().sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))
-        val target = folders.firstOrNull { it.id == folderId } ?: return
-        val minSortOrder = folders.minOf { it.sortOrder }
-        if (target.sortOrder <= minSortOrder) return
-        folderDao.updateSortOrder(folderId, minSortOrder - 1)
+        val reordered = movedFolderToFront(folderDao.getAll(), folderId) ?: return
+        writeFolderOrder(reordered)
     }
 
-    /** 上移（offset = -1）或下移（offset = +1）收藏夹，与相邻项交换 sortOrder。 */
+    /**
+     * 上移（offset = -1）或下移（offset = +1）收藏夹。
+     *
+     * 旧实现交换相邻两项的 sortOrder：同毫秒创建的两个收藏夹 sortOrder 相同（或历史数据里
+     * 存在重复值）时，交换是个空操作，点「上移/下移」毫无反应。改为按展示顺序整体重排为
+     * 连续的 0..n-1：无论历史数据是否重复，移动都一定生效，且顺序保持稳定。
+     */
     suspend fun moveFolderByOffset(folderId: Long, offset: Int) {
         require(folderId != STARRED_FOLDER_ID) { "该收藏夹不可排序" }
-        val folders = folderDao.getAll().sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))
-        val index = folders.indexOfFirst { it.id == folderId }
-        val neighborIndex = index + offset
-        if (index < 0 || neighborIndex !in folders.indices) return
+        val reordered = reorderedFolders(folderDao.getAll(), folderId, offset) ?: return
+        writeFolderOrder(reordered)
+    }
+
+    /** 把给定展示顺序在同一事务里写回为连续 sortOrder（0..n-1），避免重复键导致顺序漂移。 */
+    private suspend fun writeFolderOrder(ordered: List<FolderEntity>) {
         database.withTransaction {
-            folderDao.updateSortOrder(folders[index].id, folders[neighborIndex].sortOrder)
-            folderDao.updateSortOrder(folders[neighborIndex].id, folders[index].sortOrder)
+            ordered.forEachIndexed { position, folder ->
+                folderDao.updateSortOrder(folder.id, position.toLong())
+            }
         }
     }
 
@@ -347,10 +425,17 @@ class NotesRepository(
         folderDao.insert(DEFAULT_FOLDER)
     }
 
+    /**
+     * 新建收藏夹：sortOrder 取「当前最大值 + 1」与当前时间的较大者，保证新收藏夹永远排在最后
+     * 且与已有项不重复（旧实现直接用 System.currentTimeMillis()，同毫秒创建的两个收藏夹
+     * sortOrder 相同，之后的手动排序会静默失效）。
+     */
     suspend fun createFolder(name: String): Long {
         val cleanedName = name.trim()
         require(cleanedName.isNotBlank()) { "请输入收藏夹名称" }
-        val id = folderDao.insert(FolderEntity(name = cleanedName))
+        val now = System.currentTimeMillis()
+        val sortOrder = nextFolderSortOrder(folderDao.getAll(), now)
+        val id = folderDao.insert(FolderEntity(name = cleanedName, createdAt = now, sortOrder = sortOrder))
         check(id > 0) { "收藏夹保存失败，请重试" }
         return id
     }
@@ -379,18 +464,27 @@ class NotesRepository(
     suspend fun save(note: NoteEntity): Long = noteDao.upsert(note)
 
     /**
-     * 删除自定义收藏夹时，级联删除其中全部笔记。
+     * 删除自定义收藏夹时，级联删除其中全部笔记，并返回被删笔记的 id：
+     * 调用方据此清理这些笔记的阅读位置 / 显示格式等本地偏好，避免 id 被新笔记复用时继承旧状态。
      * 默认收藏夹与虚拟星标入口均不可删除。
      */
-    suspend fun deleteFolder(folderId: Long) {
+    suspend fun deleteFolder(folderId: Long): List<Long> {
         require(folderId != DEFAULT_FOLDER_ID && folderId != STARRED_FOLDER_ID) { "该收藏夹不可删除" }
-        database.withTransaction {
+        return database.withTransaction {
+            val removedNoteIds = noteDao.idsByFolder(folderId)
             noteDao.deleteByFolderId(folderId)
             folderDao.deleteById(folderId)
+            removedNoteIds
         }
     }
 
     suspend fun delete(id: Long) = noteDao.deleteById(id)
+
+    /** 单条星标只更新 isPinned 一列（不动正文、不改 updatedAt），与列表卡片上的即时反馈对应。 */
+    suspend fun setStarred(id: Long, isPinned: Boolean) = noteDao.setPinnedById(id, isPinned)
+
+    /** 单条置顶只更新 isTopPinned 一列，语义同 [setStarred]。 */
+    suspend fun setTopPinned(id: Long, isTopPinned: Boolean) = noteDao.setTopPinnedForNote(id, isTopPinned)
 
     private suspend fun applyToDistinctNoteIds(
         ids: Collection<Long>,

@@ -7,10 +7,14 @@
 | 功能 | 说明 |
 |---|---|
 | 笔记编辑 | 支持标题、正文、星标、收藏夹与纯文本/Markdown 格式。已有笔记默认以预览方式打开，可双击内容或使用编辑按钮进入编辑状态。 |
+| 专注阅读 | 隐藏顶栏与搜索栏、只留正文；进入后底部短暂提示「轻点正文退出专注阅读」，轻点正文或系统返回均可退出，避免出现「找不到出口」的死胡同。 |
 | 自动保存 | 每次编辑都会标记为待保存；停止输入约 700ms 后自动写入。新建笔记首次编辑立即创建草稿，返回前会等待最后一次写入完成。 |
 | 两级返回 | 编辑状态第一次返回会保存并停留在同一篇笔记的预览页；预览状态再次返回才回到笔记列表。页面返回、物理返回键、三键导航和系统手势使用同一返回逻辑。 |
 | 本地数据 | 使用 Room/SQLite 保存笔记和收藏夹；首次运行自动创建“默认收藏夹”。 |
 | Markdown | 自动识别常见 Markdown 语法，也可手动切换格式；预览支持标题、强调、列表、引用、代码、分隔线、链接和表格。 |
+| 文本格式 | 标题支持 ATX（`#`，尾部闭合 `#` 自动去除）与 Setext（`===` / `---`）；引用支持嵌套（`>>`）逐级缩进、左侧主题色引用条与 `>` 空行分段；无序列表支持任务清单 `- [ ]` / `- [x]`（只读复选框）；行内支持 `==高亮==`、`<u>下划线</u>`、`<https://…>` 自动链接与图片 `![alt](url)`（独占一行显示为「图片链接卡片」，离线不加载网络图片，点击用浏览器打开）；有序列表序号宽度随位数自适应。 |
+| 内联 SVG | `![描述](data:image/svg+xml,...)`（base64 与 UTF-8 百分号编码）或直接粘贴的 `<svg>…</svg>` 原文块在预览中离线渲染为位图（AndroidSVG 1.4，Apache-2.0，纯静态渲染、不执行 SVG 内嵌脚本）；单边位图 ≤ 2048px、原文 ≤ 512KB、含 `<script` 拒绝；渲染失败回退提示文本；列表摘要只显示 alt；纯文本笔记含自包含 SVG 时自动按 Markdown 预览。 |
+| 数学公式 | 识别 `$…$` / `\(…\)` 行内公式与 `$$…$$` / `\[…\]` / ```` ```math ```` 围栏独立公式；独立公式按 TeX 盒模型离线排版（分式上下堆叠、根式与根指数、上下标、求和/积分上下限、矩阵与分段函数、自适应定界符、重音与上下划线、\text 中文），行内公式线性化为 Unicode 数学文本（`a/b`、`√x`、`x²`、`∑ᵢ₌₁ⁿ`），单个 `$` 收紧边界避免把价格写法当公式。全部离线、无第三方渲染库。 |
 | 搜索与收藏夹 | 支持按标题和正文搜索，可创建、切换、移动和删除自定义收藏夹。删除时笔记会安全迁回默认收藏夹；默认收藏夹与“星标笔记”系统入口受保护。星标不会改变笔记原有收藏夹归属。 |
 | 列表多选 | 长按任意笔记可进入多选模式；随后可点击增减选择，并批量加入星标或批量删除。 |
 | 导入与导出 | 支持 TXT、Markdown、剪切板导入；支持 JSON、TXT 与 Markdown ZIP 本地备份和恢复。 |
@@ -32,11 +36,13 @@
 | `app/src/main/java/com/example/anjiannotes/data/NoteData.kt` | Room 实体、DAO、数据库迁移与仓库。 |
 | `app/src/main/java/com/example/anjiannotes/data/BackupSupport.kt` | JSON、TXT 与 Markdown ZIP 的备份编解码。 |
 | `app/src/main/java/com/example/anjiannotes/data/WebDavSupport.kt` | WebDAV 配置存储、加密与增量上传。 |
-| `app/src/main/java/com/example/anjiannotes/ui/` | Markdown 渲染、文本导入及格式识别。 |
+| `app/src/main/java/com/example/anjiannotes/ui/` | Markdown 渲染、文本导入及格式识别；`MarkdownTextSupport.kt` 为文本格式识别的纯函数（任务清单、Setext、闭合 `#`、高亮 / 下划线 / 自动链接、图片行、摘要清洗）。 |
+| `app/src/main/java/com/example/anjiannotes/ui/SvgSupport.kt` | 内联 SVG 的识别、data URI 解码、安全校验与摘要清洗（纯函数）；位图渲染与 LRU 缓存在 `Markdown.kt` 的 UI 层，渲染依赖 AndroidSVG 1.4。 |
+| `app/src/main/java/com/example/anjiannotes/ui/math/` | 离线公式支持：定界符识别（`MathNotation`）、LaTeX 子集解析（`MathLatexParser` / `MathSymbols` / `MathModel`）、行内线性化（`MathLinearizer`）、纯 Kotlin 盒模型排版引擎（`MathLayout`）与 Compose 绘制（`MathFormula`）。 |
 | `app/src/main/java/com/example/anjiannotes/ui/WindowSizeClass.kt` | 窗口尺寸分类（宽度四档 + 高度三档，Material3 断点）与响应式判定。 |
 | `app/src/main/java/com/example/anjiannotes/ui/AdaptiveLayout.kt` | 分类驱动的布局分档（内边距、内容限宽、抽屉限宽、双栏开关与列表 pane 宽度）与对话框自适应组件。 |
 | `app/src/main/java/com/example/anjiannotes/ui/theme/` | Material 3 主题、配色与外观偏好持久化。 |
-| `app/src/test/` | 备份、Markdown、导入、数据模型、窗口尺寸分类与单位纪律守护的单元测试。 |
+| `app/src/test/` | 备份、Markdown、导入、数据模型、收藏夹排序（`FolderOrderTest`）、窗口尺寸分类、格式判定（`NoteFormatResolutionTest`）、批量选择收敛（`NoteListSelectionTest`）、公式解析 / 线性化 / 定界符识别 / 盒模型排版（`ui/math/` 三个测试类）、文本格式识别纯函数（`MarkdownTextSupportTest`）、内联 SVG（`SvgSupportTest`）与单位纪律守护的单元测试（共 25 个测试类 / 197 项）。 |
 
 ## 构建要求
 

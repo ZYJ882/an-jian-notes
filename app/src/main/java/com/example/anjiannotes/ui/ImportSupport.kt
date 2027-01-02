@@ -9,12 +9,7 @@ enum class NoteFormatMode(val label: String) {
     MARKDOWN("Markdown"),
     PLAIN("纯文本");
 
-    fun next(): NoteFormatMode = when (this) {
-        AUTO -> MARKDOWN
-        MARKDOWN -> PLAIN
-        PLAIN -> AUTO
-    }
-
+    /** 该模式下这份正文是否按 Markdown 渲染（AUTO 按内容特征识别）。 */
     fun resolvesToMarkdown(content: String): Boolean = when (this) {
         AUTO -> looksLikeMarkdown(content)
         MARKDOWN -> true
@@ -64,18 +59,43 @@ private object MarkdownDetectionPatterns {
     val italic = Regex("(?<!\\*)\\*[^*\\n]+\\*(?!\\*)|(?<!_)_[^_\\n]+_(?!_)")
 }
 
+/**
+ * 快速排除：样本里若连一个 Markdown 语法触发字符都没有，任何判定规则都不可能命中。
+ *
+ * 覆盖 [MarkdownDetectionPatterns] 与公式识别用到的全部字面量：
+ * `#`（标题）`>`（引用）`-+*`（列表/分隔线/强调）`_`（强调/分隔线）`~`（删除线/围栏）
+ * `` ` ``（行内代码/围栏）`[`（链接/图片/公式块）`|`（表格）`$`（美元公式）`=`（Setext 下划线）
+ * `\`（\(…\)、\[…\]、\frac 等 LaTeX 命令），
+ * 以及 `1.` / `1)` 这类有序列表记号（数字后紧跟点或右括号）。
+ * 普通中文叙述绝大多数不含这些字符，于是长笔记每次输入不再逐行跑六条正则。
+ */
+private fun mayContainMarkdownSyntax(sample: String): Boolean {
+    for (index in sample.indices) {
+        when (sample[index]) {
+            '#', '>', '-', '+', '*', '_', '~', '`', '[', '|', '$', '=', '\\' -> return true
+            '.', ')' -> if (index > 0 && sample[index - 1].isDigit()) return true
+        }
+    }
+    return false
+}
+
 fun looksLikeMarkdown(content: String): Boolean {
     if (content.isBlank()) return false
 
     // 自动模式只根据明确的 Markdown 特征判断。扫描上限既覆盖一篇普通笔记，
     // 也避免超长导入文本在每次编辑时重复进行不必要的全文正则匹配。
     val sample = content.take(24_000)
+    if (!mayContainMarkdownSyntax(sample)) return false
     val lines = sample.lineSequence().toList()
     val patterns = MarkdownDetectionPatterns
 
     // 数学公式是 Markdown 预览支持的明确内容，即使笔记原来被保存为纯文本，
     // 也不能让 `$`、反斜杠和命令名直接出现在卡片和详情页中。
     if (containsMathFormula(sample)) return true
+
+    // 自包含的内联 SVG（`<svg>…</svg>` 原文块或独占一行的 data:image/svg+xml 图片）同样走
+    // Markdown 预览渲染；旧实现只认常见 Markdown 语法，纯 SVG 笔记会留在纯文本模式里显示源码。
+    if (SvgSupport.containsSvgContent(sample)) return true
 
     var score = 0
 

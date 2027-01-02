@@ -2,6 +2,370 @@
 
 所有可感知的界面与功能变化都会记录在这里。格式参考「 Keep a Changelog 」，版本号遵循 语义化版本（主版本.次版本.修订号）。
 
+## v2.26.0 — 2027-01-01
+
+**合并用户的内联 SVG「图片渲染」并修复其问题**。基线为本仓库 v2.25.0（versionCode 146）；用户上传的 `an-jian-notes-v2.23.0-source.zip` 实际是基于 v2.22.1 的源码 + 内联 SVG 渲染（AndroidSVG 1.4），**不包含** v2.23.0 / v2.24.0（公式） / v2.25.0（文本格式）的改动。本版以 v2.25.0 为基线把用户的 SVG 功能完整合入，同时修掉其代码与测试里的若干编译 / 运行时 / 安全问题，版本号升至 v2.26.0（versionCode 147），SemVer 记为 Minor。**按约定未构建 APK/AAB**；纯函数部分已在 JVM 上用 Kotlin 2.0.21 + JUnit 4 实际执行（见第 6 节），AndroidSVG 位图渲染与 Compose 集成只做静态核对 + 对照 AndroidSVG 1.4 的 javap 签名。
+
+### 1. 合并内容（来自用户的 v2.23.0 图片渲染）
+
+- 新依赖 `com.caverock:androidsvg:1.4`（Apache-2.0，约 0.3 MB）写入 `gradle/libs.versions.toml` 与 `app/build.gradle.kts`；未引入任何网络图片加载依赖。
+- 新增 `ui/SvgSupport.kt`（原样保留功能，做了修复与增强，见第 2 节）：`data:image/svg+xml`（base64 / UTF-8 百分号编码）解码、`<svg>…</svg>` 原文块识别、512KB 上限、`<script` 拒绝、`</svg>` 结束行扫描。
+- `Markdown.kt`：新增 `MarkdownBlock.InlineSvg(svg, alt, startOffset)`；解析独占一行的 `![alt](data:image/svg+xml,…)` 与行首的 `<svg>…</svg>` 块；渲染为 `MarkdownSvgImage`（后台线程 `renderToBitmap`、占位进度圈、失败提示、`BoxWithConstraints` 限制展示宽度）；搜索只取 alt；`containsSourceOffset` / `blockSearchSegments` / `MarkdownBlockRenderer` 分支补齐。
+- 新增 `SvgSupportTest`（用户原 17 项 + 本版扩充到 23 项）。
+- 与 v2.24.0 / v2.25.0 共存：公式块（`Math`）、图片链接卡片（`Image`）、SVG（`InlineSvg`）三种块互不干扰；`startsSpecialBlock` 同时识别 Markdown 公式 / 图片 / SVG 起始行；列表摘要预处理按「公式线性化 → SVG 图片行替换 alt」顺序执行。
+
+### 2. 修复用户实现中的错误（逐条）
+
+| 现象 | 原因 | 修复 |
+|---|---|---|
+| **无法编译**：`containsSourceOffset` 里 `is MarkdownBlock.InlineSvg -> block.alt.containsSourceOffset(...)` 报 `unresolved reference: block` | 扩展函数以 `when (this)` 分派，没有 `block` 这个变量（应写 `alt`） | 改为 `is MarkdownBlock.InlineSvg -> alt.containsSourceOffset(sourceOffset)` |
+| **无法编译**：`document.renderToPicture(targetWidth.toFloat(), targetHeight.toFloat())` | AndroidSVG 1.4 的 `renderToPicture` 只有 `()`、`(int, int)`、`(RenderOptions)`、`(int, int, RenderOptions)` 重载（已用 `javap` 核对），没有 `(Float, Float)` | 改传 `Int`：`renderToPicture(targetWidth, targetHeight)`；同时去掉多余的 `picture == null` 判断（Java 端返回平台类型，真正失败会抛异常并被外层捕获） |
+| SVG 图片的 alt 文本变成 `架构图](data:image/svg+xml;…)`，列表搜索 / 偏移 / `SvgSupportTest` 的 `parser_imageLine_becomesInlineSvgBlock` 全部对不上 | alt 用 `line.asSourceText(altRange.first)` 构造，该函数从起点截到**行尾**，把 `](data:…)` 一并截入 | 新增 `SourceLine.sliceAsSourceText(start, endExclusive)`，只取 alt 捕获组范围；测试同时断言 alt 不含 `data:` |
+| 极瘦高 SVG（如 `100×20000`）会生成 2048 宽 × 约 40 万高的位图，直接 OOM | 只按宽度封顶：`scale = min(宽×密度, 2048)/宽`，高度 = 高 × scale 不受限 | 宽、高**同时**按 2048px 封顶：`scale = min(密度, 2048/宽, 2048/高)`；`documentWidth/documentHeight` 为 NaN / Infinity（百分比尺寸等）时也先回退 viewBox，两处都不合法则判失败 |
+| 测试 `utf8Payload_plusSignStaysLiteral` 恒失败 | 断言 `validSvg.contains("+")`，但 `validSvg` 本身根本不含 `+`（用户实现里的测试缺陷，旧测试未真正运行过） | 改用载荷里确实带 `+` 的 SVG（`<!-- a+b -->`），并断言解码结果与原文一致 |
+| `<html><svg>…</svg></html>` 这类 HTML 包裹的内容能通过校验进入渲染层才失败 | `validateSvg` 只做 `svg.contains("<svg")` | 改为根元素正则：允许 BOM、XML 声明、前置注释与 DOCTYPE，之后必须是 `<svg` 起始；`<rect/>`、HTML 包裹均被拒 |
+| 超长 data URI 会先做 base64 / 百分号解码再被 512KB 上限拒绝，产生不必要内存峰值 | 只校验解码后的 `svg.length` | 新增 `MAX_SVG_URI_LENGTH`（编码前体积 ×3 + 256）在解码前准入；base64 解码前再按 2× 上限准入 |
+| 百分号解码把 `%-1` 当成合法字节 `0xFF` | `substring(...).toIntOrNull(16)` 接受负号 | 改为逐字符十六进制校验（`hexDigit`），非 `0-9a-fA-F` 一律返回 null |
+| 同一张 SVG 每次进出详情 / 重组都要重新解析 + 光栅化 | 只在 Composable 内 `remember`，离开组合即失效 | 新增进程内 `SvgRenderCache`（8 项 / 总像素约 1200 万 ≈ 48MB 的 LRU），命中时同步出图不闪进度圈；失败结果不缓存，重进可重试 |
+| 卡片摘要 / 纯文本导出露出 `![alt](data:image/svg+xml;base64,AAAA…)` 长串 | 预览预处理不认识 SVG data URI，行内解析器也只认 `http(s)` 图片 | 新增 `SvgSupport.linearizeSvgImageLinesForPreview`：整行 SVG 图片替换为 alt（空 alt 显示「图片」），接入 `markdownToListPreview` / `markdownToPlainText` 预处理 |
+| 只有 `<svg>…</svg>` 或 SVG data URI 图片的纯文本笔记不会自动进入 Markdown 预览（显示源码） | `ImportSupport.looksLikeMarkdown` 只认常见 Markdown 语法 | 新增 `SvgSupport.containsSvgContent`（原文块或整行 data URI 图片），`looksLikeMarkdown` 命中即返回 true |
+
+### 3. 保留的行为（与用户版一致）
+
+- `![alt](data:image/svg+xml,…)` 必须独占一行；远程 `http(s)` 图片仍走 v2.25.0 的图片链接卡片，不加载网络图片；本地文件路径不渲染。
+- 校验失败（编码损坏 / 缺根元素 / 含 `<script` / 超限）的 SVG 图片行与未闭合 `<svg` 块按普通段落展示原文；渲染失败显示「无法渲染的 SVG」+ alt。
+- 单边 2048px、原文 512KB 上限、`<script` 纵深防御、不执行脚本 / 不加载外部资源。
+- 已知边界：SVG 滤镜等 AndroidSVG 不支持的特性可能缺省绘制；data URI 内不能含未编码的 `)`。
+
+### 4. 代码与文档
+
+- `Markdown.kt`：新增 `SvgRenderResult` / `SvgRenderCache` / `renderSvgToBitmap` / `MarkdownSvgImage`；`SourceLine.sliceAsSourceText`；模型新增 `InlineSvg`；导入新增 `Image` / `BoxWithConstraints` / `CircularProgressIndicator` / `asImageBitmap` / `ContentScale` / `Dispatchers` / `withContext` / `roundToInt`。
+- `SvgSupport.kt`：在用户原文件基础上增加 `MAX_SVG_URI_LENGTH`、`SvgRootPattern`、`hexDigit`、`containsRawSvgBlock`、`containsSvgContent`、`linearizeSvgImageLinesForPreview`。
+- `ImportSupport.kt`：`looksLikeMarkdown` 增加 SVG 识别。
+- README：功能表新增「内联 SVG」、源码结构新增 `SvgSupport.kt`、测试计数更新；`gradle/libs.versions.toml`、`app/build.gradle.kts` 增加 AndroidSVG 依赖。
+
+### 5. 版本与兼容性
+
+- 版本 2.26.0（versionCode 147），基于 v2.25.0 的完整功能集（v2.23.0 九项优化 + v2.24.0 公式 + v2.25.0 文本格式）+ 用户的 SVG 图片渲染。
+- 数据库（8）、备份 JSON / TXT / Markdown ZIP 格式、WebDAV 清单（2）、SharedPreferences 文件名与返回层级均未改动；可直接覆盖安装（AndroidSVG 为新增的纯 Java 依赖）。
+- 用户上传包中的 README / CHANGELOG 仅作为参考合入，以本仓库更完整的 v2.25.0 文档为基线续写。
+
+### 6. 验证
+
+- 新增 / 合并测试：`SvgSupportTest` 23 项（原 17 项 + 修复 1 项恒失败用例 + 新增 6 项：非十六进制 `%XX`、超长 data URI 解码前拒绝、XML 声明 / 注释 / BOM 后的根元素、`containsSvgContent`、摘要线性化、列表摘要只显示 alt）。全项目 25 个测试类 / 197 项。
+- **实际执行**：`SvgSupport.kt` 与其中 18 项纯函数用例用 Kotlin 2.0.21（JDK 17）编译并以 JUnit 4.13.2 运行，18/18 通过；其余 5 项解析器集成用例依赖 `Markdown.kt`（Compose），与 `Markdown.kt` / `ImportSupport.kt` 一起仅做语法扫描、括号配平、单位纪律检查（0 违规）与逐行审阅。
+- 额外核对：下载 AndroidSVG 1.4 的 jar 用 `javap` 确认 `SVG.getFromString / getDocumentWidth / getDocumentHeight / getDocumentViewBox / renderToPicture(int,int)` 的实际签名，修正了用户代码里不存在的 `(Float, Float)` 重载调用。
+- **未执行**：Android / Compose 完整编译与 `./gradlew test`（按约定不构建、不依赖 Android SDK）；位图渲染观感需在真机确认。
+
+## v2.25.0 — 2027-01-01
+
+**Markdown 文本格式识别与显示增强**：在 v2.24.0 的公式能力之外，补齐并增强「非公式」的文本排版能力——任务清单、Setext 标题、嵌套引用、行内高亮 / 下划线 / 自动链接、图片语法卡片，以及有序列表序号与摘要清洗的细节。基线为 v2.24.0（versionCode 145），版本号升至 v2.25.0（versionCode 146），按 SemVer 记为 Minor（新增可感知的格式支持，无破坏性变更；数据库、备份、WebDAV、偏好文件均未改动）。**按约定未构建 APK/AAB**；新增的纯函数已在 JVM 上用 Kotlin 2.0.21 + JUnit 4 实际执行（见第 5 节），Compose 相关改动只做静态核对。
+
+### 1. 修复 / 增强的文本格式识别
+
+| 格式 | v2.24.0 | v2.25.0 |
+|---|---|---|
+| 任务清单 `- [ ]` / `- [x]` / `- [X]` | 按普通列表项显示，`[ ]` 原样留在正文里 | 解析出勾选状态（`MarkdownListItem.task`），正文去掉标记；渲染为只读复选框 `☐` / `☑`（已勾选主色）；同样支持嵌套缩进；`[x]` 后必须紧跟空白才算标记（`[x]foo` 保持原文） |
+| Setext 标题 | 只识别 `#` 开头的 ATX 标题，`标题` + `===`/`---` 会被当成普通段落 / 分隔线 | 段落紧跟 `===`（一级）或两个及以上 `-`（二级）时识别为标题；`---` 在段落之后按 CommonMark 规则优先作为二级标题下划线；单个 `-` 仍按空列表项处理 |
+| ATX 标题尾部闭合 `#` | `## 标题 ##` 的 `##` 留在标题文字里 | 按 CommonMark 规则去掉尾部空白 + 可选的闭合 `#` 序列（`## 标题 ##` → `标题`）；`标题###` 这种 `#` 前无空白的写法保留原文 |
+| 引用 `>` | 每行只剥一层 `>`，`>>` 会把多余的 `>` 当正文显示 | 连续剥离多层 `>` 得到嵌套深度（`>>`、`> >` 都算 2 层，最多 4 层）；单独一行 `>` 视为引用内空行（段落间隔） |
+| 行内高亮 `==文本==` | 不识别，原样显示等号 | 识别为高亮底纹（复用主题的搜索高亮配色，深浅色主题都清晰）；开标记后不能是空白、闭标记前不能是空白，`a == b` 这类带空格的等号比较不触发；转义的 `\==` 不闭合 |
+| 行内下划线 `<u>文本</u>` | 原样显示标签 | 识别为下划线文本（`TextDecoration.Underline`），未闭合时按原文输出 |
+| 自动链接 `<https://…>` | 原样显示尖括号 | 识别 `<http://…>`、`<https://…>`、`<mailto:…>`（内容不能含空白或 `<`），显示为可点击链接；`<b>` 等其它尖括号内容保持原文 |
+| 行内图片 `![alt](url)` | 显示为 `!` + 普通链接（alt 文字） | 识别为图片语法：空 alt 显示「图片」，其余显示 alt 文字并作为链接；点击打开 `url` |
+| 独占一行的图片 `![alt](url)` | 按段落文本显示（`!` + 链接） | 识别为独立 `MarkdownBlock.Image` 块，渲染为「图片链接卡片」：左侧「图」徽标 + 标题（alt，空则「图片」）+ 链接地址（单行省略）+ `›`，整卡可点；离线不加载网络图片（应用无图片加载依赖，也不为主预览引入联网行为），仅支持 `http(s)://` 图片地址 |
+
+### 2. 显示与排版改进
+
+- **引用**：引用卡片左侧新增 3dp 主题色引用条（用 `drawBehind` 按卡片实际高度绘制，不参与布局测量）；嵌套层级按 `(depth - 1) × 12dp` 缩进并略降文字对比度（0.92 → 0.78）；`>` 空行渲染为 4dp 段落间隔。
+- **任务清单**：条目左侧固定 24dp 复选框字形 `☐` / `☑`，颜色区分（未勾选 onSurfaceVariant、已勾选 primary）；正文仍支持全部行内格式（强调、链接、公式、高亮等）。
+- **有序列表**：序号列宽由固定 30dp 改为按序号位数计算（`(长度 × 8 + 10)dp`，钳制 26–46dp），`10.`、`100.` 不再被截断。
+- **图片卡片**：圆角 8dp、与代码块 / 引用同一套 `CardCorner` 语言；标题 `bodyLarge`、地址 `labelSmall` 省略显示，超长 URL 不撑破版心。
+- **列表摘要（卡片预览）**：任务清单去掉 `[ ]` / `[x]` 只留正文；`==高亮==`、`<u>`、自动链接、行内图片都经行内解析器输出纯文字（独占一行的图片显示为替代文字，空 alt 显示「图片」，不再露出 `![` 语法）。
+
+### 3. 代码与契约
+
+- 新增纯 Kotlin 文件 `ui/MarkdownTextSupport.kt`（不依赖 Compose / Android，可独立单测）：
+  - `parseTaskListMarker`（任务清单标记与正文偏移）；
+  - `setextHeadingLevel`（Setext 下划线级别）；
+  - `headingContentLength`（ATX 闭合 `#` 裁剪长度）；
+  - `findHighlightClose`（`==…==` 闭合位置与空白边界）；
+  - `findAngleAutolinkEnd`（`<https://…>` / `<mailto:…>` 结束位置）；
+  - `findUnderlineClose`（`<u>…</u>` 闭合位置）；
+  - `parseStandaloneImageLine`（独占一行图片语法，仅 `http(s)://`）；
+  - `stripTaskMarkerForPreview`（摘要 / 纯文本导出清洗）。
+- `Markdown.kt` 模型调整：`MarkdownBlock.Quote` 的行类型改为 `QuoteLine(depth, text)`；新增 `MarkdownBlock.Image`；`MarkdownListItem` 增加 `task: Boolean?`。`containsSourceOffset`、`blockSearchSegments`、`blockSearchDisplayText`、`MarkdownBlockRenderer` 全部分支补齐。
+- `parseMarkdownInline` 增加 `highlightColor` 参数（默认黄色，界面渲染传主题搜索高亮色），新增图片 / 尖括号 / 高亮三个分支，全部在通用反斜杠转义与 `*`/`_` 标记判断之前处理，避免 `![`、`<u>`、`==` 被拆成普通字符。
+- `MarkdownQuote` / `MarkdownList` 渲染更新，新增 `MarkdownImageCard`；`MarkdownInteractiveText` 的 `remember` 键加入高亮配色。
+
+### 4. 与现有行为的兼容性
+
+- 未改动任何存储、备份、WebDAV、数据库版本与偏好文件；仅影响 Markdown 预览、列表摘要与纯文本导出的显示。
+- 已有 Markdown 测试保持不变并通过（本版未改动旧断言的期望值）；旧文档里的 `==`、`<…>`、`![…](…)` 只有在满足严格边界时才会被识别为新格式，普通文本（如 `a == b`、`<b>`、`<https://…>` 之外的尖括号内容）保持原文。
+- 独占一行的 `![alt](http…)` 以前会渲染成「`!` + 链接文字」，现在渲染成图片卡片；非 http(s) 地址（如本地路径）不会被识别为图片块，仍按普通文本处理。
+
+### 5. 测试与验证
+
+- 新增 `MarkdownTextSupportTest`（8 项）：任务清单标记（勾选 / 未勾选 / 空格边界 / 非法输入）、Setext 级别、ATX 闭合 `#` 裁剪、高亮闭合与空白 / 转义边界、尖括号自动链接（http / mailto / 非链接 / 含空白 / 含 `<`）、`<u>` 闭合、独占一行图片（空 alt / 内嵌 / 后缀 / 本地路径 / 普通文本）、摘要任务标记清洗。
+- `MarkdownTest` 新增 8 项：任务清单解析、Setext 标题、ATX 闭合 `#`、嵌套引用深度与空行、独占一行图片块、行内高亮 / 下划线 / 自动链接 / 图片、列表摘要去任务标记、引用行进入文本搜索段。合计 24 个测试类 / 174 项。
+- **实际执行**：`MarkdownTextSupport.kt` + `MarkdownTextSupportTest.kt` 用 Kotlin 2.0.21 编译器（JDK 17）编译并以 JUnit 4.13.2 运行，8 项全部通过。**未执行**：Android / Compose 相关完整编译与 `./gradlew test` 未运行；`Markdown.kt`、`MarkdownTest.kt` 的新增代码仅做语法扫描、括号配平、单位纪律扫描（0 违规）与逐行审阅。
+
+## v2.24.0 — 2027-01-01
+
+**Markdown 公式能力增强**：公式识别从「只认 `$…$` 且只做字符串替换」升级为「完整定界符识别 + LaTeX 子集解析 + 行内线性化 + 独立公式结构化排版」。基线为 v2.23.0（versionCode 144），版本号升至 v2.24.0（versionCode 145），按 SemVer 记为 Minor（新增能力，无破坏性变更）。仍在离线、无第三方渲染库的前提下实现。**按约定未构建 APK/AAB**；新增的纯 Kotlin 公式模块已在 JVM 上用 Kotlin 2.0.21 编译器单独编译并以 JUnit 4 跑了 18 项断言（见第 6 节），与 Compose 的集成部分只做静态核对。
+
+### 1. 调研与参考（网络检索）
+
+| 参考 | 用到的结论 |
+|---|---|
+| KaTeX「Function Support」清单（GitHub Wiki） | 公式符号表的分组与覆盖范围（希腊字母、二元运算符、关系符、箭头、大型运算符、命名函数、定界符、间距命令的量级），以及 matrix / pmatrix / bmatrix / cases / aligned / array 等环境的定界符约定。 |
+| remark-math / markdown-it-katex 的定界符规则（npm 文档、`@ziloen/remark-math` 说明） | `$…$` 与 `\(…\)` 为行内、`$$…$$` 与 `\[…\]` 为独立公式、围栏代码块可作公式块；单个 `$` 的边界要收紧（开头后不接空白、结尾前不接空白、结尾后不接数字），否则「$123, $123」这类价格写法会被误判成公式。 |
+| Android 官方 `DrawScope.drawText` / `TextMeasurer` API 文档 | 用 `TextMeasurer.measure` 预先量出 `TextLayoutResult`、再用 `drawText(textLayoutResult, topLeft)` 直接绘制，是 Compose 1.4+ 的稳定文本绘制路径；据此把公式排版做成「先测量、算盒模型、再一次性绘制」。 |
+| Tiqian Math、huarangmeng/latex（Compose / KMP 的 TeX 排版库，仅参考思路，未引入依赖） | 用 Compose 原生测量与基线做数学排版、公式继承正文字号与颜色、解析层与渲染层分离；本版因不新增依赖、且要求离线轻量，只保留「纯 Kotlin 盒模型 + Compose 测量适配」这一自研精简实现。 |
+
+> 说明：以上第三方库均**未**加入 `build.gradle.kts`，本应用仍只有原来的 AndroidX / Compose / Room 依赖。
+
+### 2. 公式识别（增强）
+
+| 能力 | v2.23.0 | v2.24.0 |
+|---|---|---|
+| 行内 `$…$` | 任意两个 `$` 之间内容都按公式处理 | 收紧边界：开头 `$` 后不能是空白、结尾 `$` 前不能是空白 / 后不能是数字、内容不能是纯数字或金额（`5`、`12.50`、`1,299`）；`\$` 正确转为字面美元符号 |
+| 行内 `$$…$$` | 与单个 `$` 混用，规则含糊 | 明确识别为公式（内容可跨行），文本中任意位置可用 |
+| `\(…\)`、`\[…\]` | 不识别（`\(` 还会被当成被转义的普通括号） | 识别为行内 / 独立公式 |
+| 独立公式 `$$` 块 | 只有单行能碰巧生效 | 支持单行、跨多行（首行 / 末行可带文字，最多向后找 400 行，未闭合则回退普通段落） |
+| ```math / ```latex / ```tex / ```katex / ```stex 围栏 | 当普通代码块显示 | 作为独立公式块排版 |
+| 自动识别（纯文本笔记转 Markdown 预览） | `containsMathFormula` 只找 `$…$` 且要求含反斜杠 | 交给 `MathNotation.containsMath`：五类分隔符 + 数学围栏都能识别；快速排除新增 `\` 触发字符（`\(`、`\[`、`\frac` 不再漏判）；价格写法不会把普通笔记误判成 Markdown |
+| 列表卡片摘要 | `$$…$$` / `\[…\]` 以原始 LaTeX 出现在摘要里 | 独立公式先线性化为 Unicode 文本再进摘要 |
+| 正文搜索索引 | 公式块被当普通段落文本 | 公式块不参与正文搜索（展示文本是排版结果而非字符串），不影响其它块命中计数 |
+
+### 3. 公式解析（新增 `ui/math/`，纯 Kotlin）
+
+- `MathLatexParser`：LaTeX 数学子集 → AST（`MathModel`），递归下降、永不抛异常（未知命令按正体命令名输出；残缺括号 / 环境按已读内容收尾；`%` 注释、`\\` 与 `\cr` 行分隔、`&` 列分隔）。
+- `MathSymbols`：约 400 个命令的符号表（希腊字母、二元运算符、关系符、箭头、大型运算符、命名函数、定界符、`\mathbb` / `\mathcal` 字母映射、`\not` 取反表）；`\mathbb{A-Z}`、`\mathcal{A-Z,a-z}` 映射为对应 Unicode 数学字母。
+- 结构支持：
+  - 分式 `\frac` `\dfrac` `\tfrac` `\cfrac`、二项式 `\binom` `\dbinom` `\tbinom`（`a/b`、`C(n,k)`，复合分子分母自动加括号）；
+  - 根式 `\sqrt{x}`、`\sqrt[n]{x}`；
+  - 上下标 `^` `_` `'`（多级、`\limits` / `\nolimits` 覆盖默认位置），大型运算符 `\sum` `\prod` `\int` `\oint` `\bigcup`… 的上下限：`\sum` / `\lim` / `\max` 等上下堆叠，`\int` 系列在右侧；
+  - 自适应定界符 `\left…\right`（含 `\middle`、`\left.` / `\right.` 空定界符）、`\big` `\Big` `\bigg` `\Bigg` 系列；
+  - 矩阵 / 分段 / 对齐环境：`matrix` `pmatrix` `bmatrix` `Bmatrix` `vmatrix` `Vmatrix` `smallmatrix` `cases` `dcases` `rcases` `aligned` `align(*)` `gathered` `split` `array`（跳过列格式参数）`equation(*)` 等；
+  - 重音：`\hat` `\widehat` `\bar` `\overline` `\underline` `\vec` `\tilde` `\widetilde` `\dot` `\ddot` `\check` `\breve` `\acute` `\grave` `\overrightarrow` / `\overleftarrow` / `\underrightarrow` / `\underleftarrow`；
+  - 堆叠：`\overset` `\underset` `\stackrel` `\overbrace` `\underbrace`；
+  - 字体 / 文本：`\mathrm` `\mathbf` `\mathit` `\mathbb` `\mathcal` `\mathtt` `\mathsf` `\text` `\textbf` `\textit` `\texttt` `\operatorname` `\mbox`；
+  - 间距：`\,` `\:` `\;` `\!` `\quad` `\qquad` `\enspace` `\hspace{…}` `\kern` 等；杂项：`\pmod`、`\boxed`、`\not`、`\verb`、`\color` / `\textcolor`（忽略颜色保留内容）。
+- 行内间距按 TeX 量级：二元运算符两侧 0.22em、关系符 0.28em、标点右侧 0.17em、函数名与参数之间 0.17em（紧跟 `(` 不留空），行首不补间距；一元正负号自动判定（`-b`、`(-α)`、`=-\tan` 不额外留空）。
+
+### 4. 公式显示（增强）
+
+- **行内公式（线性化）**：`MathLinearizer` 把 AST 转成带风格的 Unicode 文本——变量 Serif 斜体、数字 / 运算符 / 函数名正体、`\text{}` 沿用正文字体（中文用内置 Noto Sans SC）、`\mathbb` / `\mathcal` 双线体 / 花体；
+  - 上下标优先 Unicode（`x²`、`x₁`、`aₙ₊₁`、`e⁻ˣ`、`∑ᵢ₌₁ⁿ`），映射不全时退回 `_(…)` / `^(…)`；
+  - 分式 `a/b`（复合加括号）、根式 `√x` / `√(x+1)` / `³√x`、二项式 `C(n,k)`、矩阵 `(a, b; c, d)`、分段 `{x, x ≥ 0; -x, x < 0}`；
+  - 不再像旧版那样把整段公式硬套一个斜体 Serif 样式（中文 `\text{}` 也因此不再被拉成斜体）。
+- **独立公式（结构化排版）**：`MathLayout` 是纯 Kotlin 的 TeX 盒模型引擎，`MathFormula` 用 Compose `TextMeasurer` 测量字形、`Canvas` + `drawText` 绘制：
+  - 分式：分子 / 分母缩为当前字号的 0.84 倍、围绕数学轴（0.26em）上下堆叠，画分数线；
+  - 根式：根号字形按正文高度自动放大，叠加上划线，可带左上角根指数；
+  - 上下标：0.7 倍（嵌套 0.58 倍）字号、按 TeX 的抬高 / 下沉量（0.42em / 0.16em）错位；
+  - 大型运算符上下限：`\sum` / `\lim` 等基准居中于数学轴，上限在正上、下限在正下；`\int` 上下标在右侧；
+  - 定界符 / 矩阵 / 分段函数：定界符按内容高度自动缩放并以数学轴居中；矩阵列宽取每列最大、列间距 0.7em、行间距 0.32em，整块以数学轴居中；`cases` 只有左花括号、`aligned` 左对齐；
+  - 重音：`\hat` / `\tilde` / `\dot` 等用间距修饰符字形居中压在正上方；`\overline` / `\underline` 为自适应宽度的横线；`\vec` / 箭头类用箭头字形；
+  - 超宽公式：宽度不超过可用宽度时水平居中，超过时改为横向滚动（不裁切、不缩小字号）；排版失败时回退等宽源码，绝不影响整篇预览。
+  - 颜色跟随主题（`onSurface`），字号基准 19sp；`\text{}` 中文使用正文字体族；每次排版按（源码、字号、颜色、字族、密度）记忆化，滚动与重组不重复测量。
+- **列表预览 / 自动识别 / 搜索**：见第 2 节；`MarkdownBlock` 新增 `Math` 块，`containsSourceOffset`、`blockSearchSegments`、`MarkdownBlockRenderer` 全部补齐分支。
+
+### 5. 代码与契约
+
+- 新增 7 个主源码文件（`ui/math/`）：`MathModel.kt`（AST 与间距规则）、`MathSymbols.kt`（符号表与字体映射）、`MathLatexParser.kt`、`MathLinearizer.kt`、`MathNotation.kt`（定界符识别与预览线性化）、`MathLayout.kt`（纯 Kotlin 排版引擎，泛型于字形类型 `G`，可脱离 Compose 单测）、`MathFormula.kt`（Compose 测量适配 + 绘制 + `MathBlockView`）。
+- `Markdown.kt`：`parseMarkdownInline` 重写公式分支（先于反斜杠转义判断 `\(` / `\[`，美元符号走收紧边界）；块解析新增 `readDisplayMathBlock` 与数学围栏；删除旧的 `latexToDisplayText` / `findClosingMathDelimiter` / `toSuperscript` / `toSubscript`（约 100 行字符串替换式实现）；`markdownToPlainText` / `markdownToListPreview` 先做独立公式线性化预处理。
+- `ImportSupport.kt`：`mayContainMarkdownSyntax` 快速排除补充 `\` 触发字符。
+- 文档：README 功能表新增「数学公式」、源码结构新增 `ui/math/`、测试计数更新。
+
+### 6. 测试与验证
+
+- 新增 3 个测试类共 18 项：`MathLatexParserTest`（7 项：分式 / 根式、上下标与上下限、运算符间距、矩阵 / 分段 / 定界符、重音与字体、AST 结构、残缺输入不抛异常）、`MathNotationTest`（5 项：五类分隔符识别、价格写法不误判、单个 `$` 边界、预览线性化、围栏语言）、`MathLayoutEngineTest`（6 项：分式高度与分数线、根号与上划线、上下标 / 上下限、矩阵字形数与尺寸、分段函数、残缺输入布局有限）。`MarkdownTest` 新增 7 项（多行 / 单行 / `\[…\]` 独立公式块、数学围栏、未闭合 `$$` 回退段落、`\(…\)` 与 `$` 边界、列表摘要线性化、公式块不计入正文搜索）。合计 23 个测试类 / 158 项。
+- **实际执行**：用 Kotlin 2.0.21 编译器（JDK 17）单独编译 6 个纯 Kotlin 公式源文件与 3 个公式测试类，并以 JUnit 4.13.2 运行：18 项全部通过；另以 3000 条随机 token 组合 + 60 条残缺输入对解析 / 线性化、4000 条随机组合对排版引擎做 fuzz，0 崩溃、0 NaN / 负尺寸。
+- **未执行**：Android / Compose 相关的完整编译与 `./gradlew test` 未运行（按约定不构建、不依赖 Android SDK），`Markdown.kt`、`MathFormula.kt` 与 `MarkdownTest` 的改动仅做词法 / 括号配平 / 单位纪律扫描与逐行 diff 审阅。
+- 兼容性：数据库版本（8）、备份 JSON / TXT / Markdown ZIP 格式、WebDAV 清单（2）、SharedPreferences 文件名与既有返回层级均未改动；公式只影响 Markdown 预览与列表摘要的显示。行内公式的间距与样式比旧版更接近排版惯例（例如 `$a+b$` 现在显示为 `a + b`，`$k\in\mathbb{Z}$` 显示为 `k ∈ ℤ`），`MarkdownTest` 中 3 处旧断言已同步更新。
+
+## v2.23.0 — 2027-01-01
+
+一次覆盖「修复错误 / 优化代码 / 优化性能 / 优化逻辑 / 优化操作逻辑 / 美化界面 / 优化动画 / 优化动画速度 / 省电」九项的修订版本。基线为 v2.22.1（versionCode 143），版本号升至 v2.23.0（versionCode 144），按 SemVer 记为 Minor：含可感知的交互与视觉改进（专注阅读出口、标题占位、选中态过渡、动效提速），并修复搜索、删除、恢复、外部文件导入、备份编解码等处的缺陷。**按约定未构建 APK/AAB、未运行 Gradle 与单元测试**，以下内容均为静态核对结果。
+
+### 1. 修复的错误（逐条可复现）
+
+| 现象 | 原因 | 修复 |
+|---|---|---|
+| 搜索框输入 `%` 会列出全部笔记，输入 `_` 时任意单字都被当作命中 | 关键词原样拼进 SQL `LIKE '%' || :query || '%'`，`%` / `_` 仍是通配符 | 新增 `escapeLikePattern()` 转义 `%`、`_` 与 `\`，DAO 查询加 `ESCAPE '\'`，单个关键词也按字面匹配 |
+| 删除笔记后，新建的同 id 笔记继承了旧笔记的阅读位置、光标与「纯文本 / Markdown」手动覆盖 | Room 的 `INTEGER PRIMARY KEY` 在删除最大行后会把同一 id 重新分配给新笔记，而 `NotePositionStore` / `NoteFormatOverrideStore` 从未在删除路径清理 | 删除单条、批量删除、删除收藏夹（`deleteFolder` 现返回被删笔记 id）后由 `NotesViewModel.forgetNotePreferences()` 清除这些偏好；恢复备份时整表清空（`NotePositionStore.clear()` 为新增） |
+| 恢复备份后「看起来恢复成功」，但重启应用后列表为空、收藏夹还停在旧位置 | `restoreSnapshot` 只改了内存里的 `selectedFolderId`，没有写回 `FolderSelectionPreferences`，重启后读回的收藏夹 id 可能已不存在 | 新增 `resetLocalStateAfterRestore()`：统一清空格式覆盖 / 阅读位置、清空搜索词，并用 `selectFolder(DEFAULT_FOLDER_ID)` 持久化 |
+| 双栏模式下恢复备份，右侧详情仍展示被替换掉的旧笔记 | 恢复成功回调只清了墓碑与格式覆盖，没有清 `selectedDetail` | 四处恢复回调（ZIP / JSON / TXT / WebDAV）成功后改为调用 `clearDetailPaneSelection()` |
+| 从其他应用打开文本文件时，若 Activity 因语言切换、字体缩放或进程重建再次创建，会重复导入、多出一篇相同笔记 | `LaunchedEffect(externalFileUri)` 只在 URI 变化时触发，重建后 Intent 仍是同一个 URI | 用 `rememberSaveable` 记住已处理的 URI（`handledExternalUri`），重建后直接跳过 |
+| 双栏（平板）下从其他应用打开文件，按返回后页面停在详情页出不来 | 导入流程直接 `page = AppPage.Detail(...)` 绕过了双栏的保存交接；`handleDetailBack` 空意图分支又只在 `!twoPane` 时回列表 | 导入改为走 `openDetailTarget()`；`handleDetailBack` 空意图分支在「双栏且 page 仍为 Detail」时同样回列表 |
+| 专注阅读隐藏顶栏后没有任何可见出口，只认系统返回 | 专注模式只留正文；`onClick` / 返回键是唯一退出路径，且没有提示 | 进入后底部浮出约 2.6 秒的「轻点正文退出专注阅读」提示胶囊；Markdown 与纯文本预览点击空白处即可退出（点到链接仍打开链接），双击编辑、系统返回行为不变 |
+| 编辑新笔记时标题区一片空白，看不到该在哪里写标题 | 原生标题 `EditText` 没有 hint | 标题输入框加占位「标题」（正文色 36% 透明度，随主题变化）；同时标题字号 22sp → 26sp，贴近预览的 28sp |
+| 编辑中从菜单「切换为纯文本 / Markdown」，可能把最后一两个字写丢 | 切换调用的 `markEdited()` 读的是 Compose 状态里的 `contentValue`，可能落后于原生输入框 | 编辑态改为直接取 `nativeContentEditor.text` 作为本次草稿内容 |
+| 收藏夹「移到最前」在多个收藏夹 `sortOrder` 相同（同毫秒创建 / 历史数据）时点了没反应 | 旧实现写回「最小值 − 1」，目标已在最小值时直接 `return` | 新增纯函数 `movedFolderToFront()`，与上移 / 下移一样整体重排为 `0..n-1` 后在同一事务写回；仓库层抽出 `writeFolderOrder()` |
+| Markdown ZIP 备份里标题含字面量「反斜杠 + n」（如路径 `C:\new`）时，恢复后变成换行 | `yamlUnquote` 按固定顺序做三次 `replace`，`\\n` 先被当成转义换行 | 改为逐字符单遍反转义，只处理 `\n`、`\"`、`\\`，其它组合原样保留 |
+| TXT 明文备份恢复后正文末尾的换行丢失（`"第一行\n"` 往返成 `"第一行"`） | 旧格式「末尾无换行就补一个」，解码时无条件去掉一个，无法区分原本是否有结尾换行 | 笔记区块新增 `trailingNewline=true/false` 字段；旧解码器会忽略这个未知键，旧备份缺该键时仍走旧规则，向后兼容 |
+| WebDAV 列目录时，名字里带 `notes` 字样的条目被当成目录自身过滤掉 | `listFiles` 用 `!it.contains("notes")` 一刀切 | 改为只排除与请求目录同名的自身条目（`it != selfName`） |
+| 新建 / 重命名收藏夹时名称为空，确认按钮仍可点且没有任何反应 | 回调里 `if (name.isNotBlank())` 静默返回，按钮没有禁用 | 按钮 `enabled` 跟随输入；输入框支持键盘「完成」直接提交 |
+
+### 2. 代码优化
+
+- 详情页在「双栏 pane」与「整页导航」两处逐字重复的 `NoteDetailPage(...)` 调用收口为一个 Composable lambda `detailPage`，参数与回调只维护一份（此前 `onBack` 的 `wasNewNote` 判定、`folders`、导出 / 复制回调各写了两遍）。
+- 新增 `FolderOrder.movedFolderToFront()` / `writeFolderOrder()`：置顶与上移、下移共用同一写回逻辑，不再各自拼 sortOrder。
+- 新增 `escapeLikePattern()`（SQL 通配符转义）、`NoteFormatOverrideStore.remove()`、`NotePositionStore.clear()`，并把恢复收尾收口到 `resetLocalStateAfterRestore()`，删除清理收口到 `forgetNotePreferences()`。
+- `NotesViewModel` / `NotesViewModelFactory` 显式接收 `NotePositionStore` 与 `NoteFormatOverrideStore`，偏好清理不再散落在界面层。
+- `NoteDraftSnapshot` 由「已判定好的 `isMarkdown`」改为「格式模式 `formatMode`」，判定时机后移到保存前。
+- 清理细节：`NativeNoteTitleEditor` 的焦点请求改用自己的 `lastFocusRequest` 字段（不再借用 `View.tag`）；`NativeNoteEditor.update` 的错位缩进；`Theme.kt` 对两处既有废弃 API 增加 `@Suppress("DEPRECATION")` 说明；`AnJianApplication` 去掉重复的 WebDAV 配置预热。
+
+### 3. 性能
+
+- **输入路径最大的开销已移除**：旧实现 `markEdited()` 在每个按键都对整篇正文（最多 2.4 万字符）重跑 `looksLikeMarkdown` 来填 `isMarkdown`。现在快照只记格式模式（O(1)），Markdown 特征识别只在真正保存前做一次。
+- 编辑态「语法提示」的自动识别改为 220ms 防抖：输入停顿后才扫描一次，连续打字期间零全文正则；进入预览时仍按当前正文即时判定，渲染结果不变。
+- 原生编辑器的滚动条手势 `pointerInput` 不再以 `scrollRange` 为 key：正文变长不会重启手势识别；可滚动范围与滚动位置改在绘制 / 拖动时现读，既少一次组合期依赖，也修复了长文变长后滑块按旧范围定位的问题。
+- 列表卡片与设置项的选中态改为 `animateColorAsState`：只在颜色变化时动画，不触发重新测量。
+
+### 4. 逻辑
+
+- 删除笔记（单条 / 批量 / 随收藏夹级联）与恢复备份两条会重建 id 空间或删行的路径，统一维护本地偏好，避免「同 id 继承旧状态」。
+- 恢复备份后的收藏夹回退改为持久化，并清空搜索词。
+- 外部文件导入只处理一次，且双栏下走既有保存交接流程。
+- 编辑态显示格式切换读取原生最新文本，避免切换瞬间的丢字。
+
+### 5. 操作逻辑
+
+- 专注阅读：轻点正文退出 + 2.6 秒提示；普通预览单击正文仍不做事，双击进编辑、单击链接仍照旧。
+- 新建 / 重命名收藏夹：空名称按钮置灰、键盘「完成」提交。
+- 双栏下打开外部文件不再绕路导致返回死循环。
+- 搜索无结果空态新增「清除搜索」按钮，一键清空关键词（此前只能点开搜索栏手动删字）。
+
+### 6. 界面
+
+- 列表卡片：选中 / 批量选择态的底色与描边由瞬切改为短过渡；卡片形状 `remember` 复用。
+- 设置项（主题 / 字体 / 动效档位）：卡片底色、描边、左侧圆形徽标底色平滑过渡。
+- 双栏右侧空态补上与列表空态同款的「笺」圆形印记，两处空状态视觉一致。
+- 编辑态标题：26sp（原 22sp）与预览 28sp 同一量级，并带「标题」占位。
+- 专注阅读底部提示胶囊（反色表面，圆角 50%）。
+
+### 7. 动画
+
+- 列表卡片、设置选项新增颜色过渡动画（`tween(motion.fast)`，来自当前动效档位）。
+- 专注阅读提示：淡入 + 0.92 缩放进入，微反馈时长淡出。
+- 其余动画保持原设计：只用 alpha / scale / 高度展开等绘制层或既有结构，不新增会触发重排的布局动画。
+
+### 8. 动画速度
+
+- 四档整体再提速：极速 50 / 70 / 100ms（原 60 / 80 / 110），标准 75 / 100 / 140，舒展 105 / 140 / 185，沉浸 135 / 175 / 240；档位仍严格递增，极速档仍满足既有「快速轻量」上限（`MotionLevelTest` / `MotionTokensTest` 契约不变）。
+- 进入详情页的整页淡入由 `medium` 改为 `fast`：内容更早达到完全不透明，减少「等页面出现」的感觉。
+
+### 9. 省电
+
+- 每按键一次的全文本 Markdown 识别 → 每次保存一次；编辑提示识别 220ms 防抖（连续输入期间不扫描）。
+- 去掉冷启动时对 WebDAV 配置的重复 AndroidKeyStore 解密（`AnJianApplication` 预热不再 `webDavConfigStore.load()`，只保留 ViewModel 的一次异步读取）。
+- 原生滚动条不再因正文长度变化重启手势识别；滚动仍只触发 Canvas 重绘，不触发组合。
+- 新增的颜色过渡只在选中态变化时运行，静止状态零额外帧。
+
+### 10. 验证与兼容性
+
+- 按约定只做静态验证：全部 52 个 Kotlin 文件（32 主源码 + 20 测试）括号配平、未使用 import、单位纪律（无 px 字面量、无 sp 进尺寸、无 dp 进文字、无全局缩放）检查通过；改动文件逐行 diff 审阅。
+- 单元测试新增 4 项：`SearchSupportTest`（LIKE 通配符转义）、`FolderOrderTest`（重复 sortOrder 下置顶）、`MarkdownZipBackupCodecTest`（含反斜杠标题往返）、`PlainTextBackupCodecTest`（结尾换行往返），合计 20 个测试类 / 133 项。**未在本地运行 Gradle 测试**。
+- 数据库版本（8）、JSON 备份格式（schemaVersion 1）、Markdown ZIP 格式（schemaVersion 1）、WebDAV 清单（schemaVersion 2）与 SharedPreferences 文件名均未改动；TXT 备份只新增一个可忽略字段，旧文件仍可导入，新文件也可被旧版忽略该字段后按旧规则读取。可从 v2.22.1 直接覆盖安装。
+
+## v2.22.1 — 2027-01-01
+
+操作逻辑一致性修订：修复 v2.22.0 引入「显示格式手动覆盖」后列表与详情判定不同源，以及批量选择、复制副本、导入后定位、双栏切换笔记时残留旧状态等交互问题。基线为 v2.22.0（versionCode 142），版本号升至 v2.22.1（versionCode 143）。本版只做缺陷修复与状态一致性收口，无新功能、无数据库 / 备份 / WebDAV 协议变更，按 SemVer 记为 Patch。
+
+### 1. 操作逻辑修复
+
+| 现象 | 原因 | 修复 |
+|---|---|---|
+| 详情页切换为「纯文本」后返回列表，卡片仍显示 `MD` 角标，摘要仍按 Markdown 清洗（去掉 `**`、表格管道等） | v2.22.0 让详情页按「手动覆盖 > 存储标记 > 内容特征」判定，但列表摘要 / 角标仍沿用旧规则 `isMarkdown \|\| looksLikeMarkdown(content)`，两处对同一篇笔记得出不同结论 | 抽出与详情页同源的 `noteUsesMarkdownPreview(note, formatOverride)`：手动 `PLAIN` / `MARKDOWN` 优先；`NoteListPreviewCache` 缓存键加入覆盖值；`NoteFormatOverrideStore` 新增进程内 `revision` 流，切换格式后列表立即刷新，无需等自动保存更新 `updatedAt` |
+| 列表处于批量选择态时，从抽屉切换收藏夹（选中态仍可边缘滑出抽屉）后，「已选择 N 条」与批量删除 / 星标 / 置顶仍作用到上一个收藏夹的笔记 | 选择集 `selectedNoteIds` 只在手动「取消 / 删除完成」时清空，列表身份变化与内容变化都不会回收 | 列表身份（收藏夹 / 搜索态）变化时退出选择态并关闭待确认删除；列表内容变化时用 `retainVisibleSelection()` 只保留仍可见的 id |
+| 把手动设为「纯文本」的笔记「复制到另一个收藏夹」后，副本重新按内容特征显示成 Markdown | 副本只继承了 `isMarkdown`，没有继承本地格式覆盖；`copyNoteToFolder()` 也不返回新 id | `copyNoteToFolder()` 回调新笔记 id，宿主把源笔记的格式覆盖同步写到副本；无手动覆盖时保持原有自动识别 |
+| 在搜索过滤状态下导入文件 / 剪切板，提示「已导入 1 条笔记」但列表里看不到新笔记 | 导入只按当前收藏夹落库，没有清理仍在生效的搜索关键词 | 导入成功后清空当前关键词（与新建笔记返回列表同一原则）；不关闭搜索栏，用户可继续搜索 |
+| 双栏模式下，在右侧详情打开正文搜索后点左侧另一篇笔记，上一篇的关键词与「1/3」命中计数被带到下一篇且搜索栏仍展开 | 详情搜索状态使用无键 `remember`，切换笔记时只重置了带 `noteId` 键的状态 | 监听 `noteId` 变化并调用 `closeDetailSearch()`，保证搜索只属于当前笔记 |
+| 编辑态通过菜单「复制全文」可能少最后一个字；「复制到另一个收藏夹」可能复制到尚未同步的正文 | 原生输入框最后一次输入可能尚未回到 Compose 状态；复制路径没有像导出那样先同步 | 两条路径都先 `syncNativeContentBeforePreview()`，并直接读取原生输入框当前文本；副本的 `isMarkdown` 也按这份最新文本重新解析 |
+
+### 2. 代码与契约
+
+- 新增纯函数 `noteUsesMarkdownPreview(note, formatOverride)` 与 `retainVisibleSelection(selected, visible)`，把「格式判定优先级」与「选中集可见性收敛」变成可单测契约。
+- `NoteFormatOverrideStore.save()` 在值未变化时不再重复写入偏好，也不触发列表刷新；`clear()`（恢复备份）照常递增版本以刷新列表。
+- 新增 `NoteFormatResolutionTest`（5 项）与 `NoteListSelectionTest`（3 项），覆盖覆盖优先级、未知值回退、摘要缓存按覆盖隔离、选中集收敛；测试规模为 20 个测试类 / 129 项。
+
+### 3. 验证与兼容性
+
+- 本版仅静态验证：全项目 52 个 Kotlin 文件词法清洗后括号配平异常 0、未使用 import 0；改动文件逐行 diff 审阅；新增逻辑均落到可单测纯函数。**按约定未构建 APK/AAB、未在本地运行 Gradle 测试**，Compose 重组与双栏实际观感需本地构建后确认。
+- 未改数据库版本（8）、备份 JSON / TXT / Markdown ZIP 格式、WebDAV 清单（2）、SharedPreferences 文件名与既有返回层级；可从 v2.22.0 直接覆盖安装。
+- 仍需手动确认的边界：双栏内列表星标 / 置顶与详情菜单状态在极端并发输入下的同步、长文 `LazyColumn`、其余短对话框在手表上的宽度适配（均与上一版相同，未纳入本版）。
+
+## v2.22.0 — 2027-01-01
+
+一次覆盖「修复错误 / 优化代码 / 优化性能 / 优化逻辑 / 优化操作逻辑 / 美化界面 / 优化动画 / 优化动画速度 / 省电」九项的修订版本。基线为上传的 v2.21.3（versionCode 141），版本号升至 v2.22.0（versionCode 142）。本版按 Minor 处理：含可感知的界面与交互修正（圆角、触控区、专注阅读顶栏动效、格式切换行为），数据格式、备份协议、WebDAV 协议与返回层级均未改动。已用 AGP 8.6.1 / Kotlin 2.0.21 实测编译，并跑通全部 18 个测试类、121 项单元测试。
+
+### 1. 修复的错误（逐条可复现）
+
+| 现象 | 原因 | 修复 |
+|---|---|---|
+| 重新打开长笔记偶尔回到顶部 | 恢复阅读位置只等了一帧；正文（表格 / 代码块 / 公式）尚未测量完时 `maxValue` 仍是 0，`scrollTo` 被钳成 0 且不再重试 | `RememberNoteReadingPosition` 等 `maxValue > 0` 再定位（上限 480ms）；等待期间用户已自己滑动则以用户位置为准 |
+| 搜索时列表被莫名拽回原处 | 列表位置恢复的 `LaunchedEffect` 把 `notes.size` 也当作 key：搜索每敲一个字结果数变化就重新 `scrollToItem` | key 只保留「列表身份」（收藏夹 / 搜索态）；结果数变化、删一条、新建一条都不再触发恢复 |
+| 删除笔记后又「复活」 | 删除确认时编辑页仍有一次 700ms 防抖保存（或正在飞行的写入）会在删除之后把同 id upsert 回来 | 删除 / 丢弃空草稿时登记墓碑 id，`detailOnSave` 丢弃墓碑 id 的迟到保存；恢复备份（重建 id 空间）后清空墓碑 |
+| 「上移 / 下移收藏夹」偶尔没反应 | 同毫秒创建的两个收藏夹 `sortOrder` 相同，交换相邻 `sortOrder` 是空操作 | 新建时 `sortOrder` 取 `max(now, 已有最大值+1)` 保证唯一；移动改为按展示顺序整体重排为 `0..n-1`（新增纯函数与 6 条单测） |
+| 「切换为纯文本 / 切换为 Markdown」点了没变化，重新打开又变回 Markdown | 预览是否按 Markdown 渲染取的是「存储标记 **或** 内容识别」，切换写回的标记立刻被内容识别覆盖；数据库只有 `isMarkdown` 一个布尔，无法区分「没选过」与「手动选了纯文本」；菜单还用 `next()` 轮转（自动→Markdown→纯文本→自动），前两次点击常常看不出变化 | 显示格式改由格式模式单独决定（Markdown → 渲染 / 纯文本 → 不渲染 / 自动 → 按内容识别），并把菜单里的显式选择记进本地偏好 `NoteFormatOverrideStore`（优先于 `isMarkdown`，恢复备份时清空）：切换立即生效、重新打开后保持；菜单文案与编辑态语法提示用同一判定。没手动选过的纯文本笔记仍按「自动」识别内容，不会因此退回显示原始星号 |
+| 重新导入自定义字体要重启才生效 | 每次导入都覆盖同一路径 `custom_note_font.ttf`，Compose 的 `remember(font, customPath)` 与系统 Typeface 缓存都按路径命中 | 每次导入写入带时间戳的新文件名，成功后清理旧字体文件 |
+| 导入字体失败静默无反应 | 整段复制包在 `runCatching` 里，异常被吞掉 | 在「重新导入字体」下方显示失败原因；额外限制字体 ≤ 24MB 并清理写了一半的文件 |
+| 设置里「关于 → 安装」点了没反应 | 这一行挂着空 `onClick`，却带「›」箭头 | 打开关于对话框（版本号 + 离线说明） |
+| 专注阅读里第一次返回「没反应」 | 从搜索态直接进入专注阅读时搜索态残留，返回先被用于关搜索 | 进入专注阅读前先收起搜索并清空 |
+| 星标 / 置顶可能覆盖正在编辑的正文 | 列表卡片的星标 / 置顶是整行 upsert | 改成只 UPDATE 对应一列（`setPinnedById` / `setTopPinnedForNote`），不碰正文与 `updatedAt` |
+| 进入 / 退出专注阅读正文会瞬移一条顶栏高度 | 顶栏只有淡入淡出，没有高度变化 | 顶栏改为淡入淡出 + 垂直展开 / 收起 |
+| 光标每移动一次就写一次偏好 | `onSelectionChanged` 每键必回调，每个字符一次 SharedPreferences | 改为 400ms 防抖，停止输入后合并写一次 |
+| 编辑后回到预览又被拽回搜索命中处 | 「打开即定位到命中」的 `LaunchedEffect` 会随文档变化重跑 | 加一次性闸门（Markdown 与纯文本两路各一处） |
+| 搜索栏关闭再打开闪一下上次的「1/3」 | `closeDetailSearch` 没有清 `searchTotal` | 一并归零 |
+| 冷启动列表要等 180ms 才出现 | 空关键词也被 180ms 防抖 | 防抖按关键词是否为空分档（空 → 0ms，非空 → 180ms） |
+| 主线程做 AndroidKeyStore 解密 | WebDAV 配置在 ViewModel 构造时同步 `load()` | 改为 IO 线程异步加载；用 `compareAndSet` 回填，慢一步的读取不会冲掉刚保存的新配置 |
+| 协程取消被当成业务失败 | `runCatching` 吞掉 `CancellationException` | 新增 `runSafely`：取消照常传播；批量操作失败也不再向 `viewModelScope` 抛异常 |
+| 小屏 / 大字号的星标、置顶难点中 | 点击区只有字形大小（约 30dp 高、20dp 宽） | 两个按钮都撑到 40dp 触控区，字形与底色保持不变 |
+| 应用内搜索图标不一致 | 列表用单色 `⌕`，详情页与搜索栏用彩色 `🔍` | 统一为单色 `⌕` |
+
+### 2. 代码与逻辑收口
+
+- 详情页回调收口：整页导航与双栏 pane 两处逐字重复的 `onSave` / `onDiscardEmptyDraft` / `onCopyToFolder` 只保留一份实现（`detailOnSave` 等本地函数）。
+- `readTextFromUri` 收口两处备份读取；`detailFolders` 记忆化，两处详情调用不再每次重组各 `filter` 一遍。
+- 删除已被直接切换取代的 `NoteFormatMode.next()`、未使用的 `folderName`、死代码 `pendingScrollRestore`（编辑态没有 `verticalScroll`，那段恢复从未生效）与未使用的 import。
+- 新增可单测的纯函数：`FolderDisplayOrder`、`nextFolderSortOrder()`、`reorderedFolders()`；新增 `data/NoteFormatOverrideStore.kt`（单篇笔记的显示格式手动覆盖，本地偏好，不入库不入备份）。
+- `WebDAV` 错误响应体读掉并关闭，避免 401/403 时连接不能及时释放。
+- 返回层级、搜索 / 专注优先级、空草稿策略等既有契约保持不变（`BackNavigationTest`、`NoteDetailExitPolicyTest` 全绿）。
+
+### 3. 性能
+
+- `looksLikeMarkdown()` 增加「语法触发字符」快速排除：普通叙述不再逐行跑 6 条正则 —— 这是长笔记每次敲键的最大开销。判定结果与旧实现完全等价（全部触发字符逐一对照）。
+- 自动模式下 `previewUsesMarkdown` 不再对同一份正文重复扫描第二遍。
+- 列表卡片不再每次重组都调用 `looksLikeMarkdown(note.content)`；摘要缓存把「正文摘要 + 是否 Markdown」合并为一条缓存项，格式识别只做一次（旧实现取一次摘要要判定两遍）。
+- 原生编辑器滚动条改为在绘制阶段读取版本号：滚动回调只触发 Canvas 重绘，不再带动整页重组。
+- 点击卡片直接复用卡片已算好的命中偏移，不再重跑 `findSearchMatch`。
+- 表格单元格 / 表头 `TextStyle` 真正用 `remember` 缓存（旧注释写着「只构造一次」，实际每次重组都在 `copy`）。
+
+### 4. 动画与动画速度
+
+- 四档动效整体提速：极速 60 / 80 / 110ms（原 80 / 100 / 140），标准 85 / 115 / 155，舒展 110 / 150 / 200，沉浸 140 / 190 / 260；档位仍严格递增，极速档仍满足既有「快速轻量」契约（`MotionLevelTest` / `MotionTokensTest` 全绿）。
+- 专注阅读顶栏进出改为高度 + 透明度联动，正文不再瞬移。
+
+### 5. 界面
+
+- 列表卡片圆角 6dp → 12dp；星标 / 置顶行的触控区统一到 40dp。
+- 列表空态增加与抽屉头像同款的「笺」圆形印记（无匹配时显示 `⌕`）。
+- 搜索入口统一为单色 `⌕`（列表顶栏、详情顶栏、详情搜索栏三处一致）。
+
+### 6. 省电
+
+- 去掉两个高频唤醒源：「每次光标移动一次偏好落盘」与「滚动时每帧一次整页重组」。
+- 长文本输入路径的正则扫描改为线性字符预检，输入与快速滚动阶段更少 CPU 占用。
+- WebDAV 配置解密不再占用启动主线程；保留既有的 `WhileSubscribed(5s)` 订阅策略与「仅预览态保持屏幕常亮」。
+
+### 7. 验证与兼容性
+
+- `./gradlew :app:testDebugUnitTest`：18 个测试类、121 项全部通过（新增 `FolderOrderTest` 6 项，`ImportSupportTest` 增 1 项快速排除回归）。
+- `./gradlew :app:compileDebugKotlin`：无错误；仅余 2 条既有 API 废弃告警（`statusBarColor` / `navigationBarColor`），无新增告警。
+- 数据库版本（8）、备份 JSON / TXT / Markdown ZIP 格式、WebDAV 清单版本（2）与偏好文件名均未改动，可直接覆盖安装。
+
 ## v2.18.2 — 2026-11-15
 
 代码结构优化：把四类「同一套逻辑散落在多处各自维护」的重复实现收口为单一实现，并把滚动条几何规则固化为可单元测试的纯函数契约。**行为零变化**——不改任何界面文案、颜色、尺寸、间距、动画、数据格式、备份／WebDAV 协议、返回层级与键盘避让规则。属于 SemVer Patch 修订：纯内部重构 + 契约测试，无新功能、无可感知行为变化（沿用 v2.16.5 优化代码／v2.16.6 优化性能／v2.16.7 优化动画／v2.18.1 操作逻辑一致性优化均记 Patch 的项目惯例）。

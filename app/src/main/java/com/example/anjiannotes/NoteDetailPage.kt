@@ -25,9 +25,11 @@ import android.util.Log
 import androidx.core.content.res.ResourcesCompat
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ScrollState
@@ -50,6 +52,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -58,6 +61,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -95,6 +99,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.anjiannotes.data.FolderEntity
 import com.example.anjiannotes.data.NoteEntity
+import com.example.anjiannotes.data.NoteFormatOverrideStore
 import com.example.anjiannotes.data.NotePositionStore
 import com.example.anjiannotes.ui.screenHorizontalPadding
 import com.example.anjiannotes.ui.rememberIsWatchWindow
@@ -105,7 +110,6 @@ import com.example.anjiannotes.ui.MarkdownPreview
 import com.example.anjiannotes.ui.LocalMarkdownFontFamily
 import com.example.anjiannotes.ui.MarkdownSyntaxHint
 import com.example.anjiannotes.ui.NoteFormatMode
-import com.example.anjiannotes.ui.looksLikeMarkdown
 import com.example.anjiannotes.ui.RememberNoteReadingPosition
 import com.example.anjiannotes.ui.extractLinkAt
 import com.example.anjiannotes.ui.findSearchMatchRanges
@@ -135,6 +139,8 @@ internal fun NoteDetailPage(
     initialPinned: Boolean,
     folders: List<FolderEntity>,
     positionStore: NotePositionStore,
+    // 用户在菜单里手动选过的显示格式（Markdown / 纯文本），优先于数据库里的 isMarkdown 标记。
+    formatOverrideStore: NoteFormatOverrideStore,
     keepScreenOnWhileReading: Boolean,
     // 编辑器协程作用域由宿主（NotesApp）提供：双栏 pane 切换选中时详情组合会销毁，
     // 提升后的作用域保证防抖窗内的最后编辑仍能落盘。单栏整页导航下由默认值创建，
@@ -170,10 +176,18 @@ internal fun NoteDetailPage(
     var showCopyFolderPicker by remember { mutableStateOf(false) }
     var showDetailMenu by remember(noteId, seed) { mutableStateOf(false) }
     var focusMode by remember(noteId, seed) { mutableStateOf(false) }
+    // 专注阅读的出口提示：进入后短暂显示「轻点正文退出」，之后自动淡出，不长期占用视觉。
+    var showFocusHint by remember(noteId, seed) { mutableStateOf(false) }
     var formatMode by remember(noteId, seed) {
         mutableStateOf(
             if (note != null) {
-                if (note.isMarkdown) NoteFormatMode.MARKDOWN else NoteFormatMode.PLAIN
+                when (formatOverrideStore.load(note.id)) {
+                    NoteFormatOverrideStore.MARKDOWN -> NoteFormatMode.MARKDOWN
+                    NoteFormatOverrideStore.PLAIN -> NoteFormatMode.PLAIN
+                    // 没手动选过：存了 Markdown 标记就是 Markdown，否则按「自动」交给内容特征识别。
+                    // 旧实现一律落到「纯文本」，于是纯文本笔记里新写进去的 Markdown 永远不会被识别。
+                    else -> if (note.isMarkdown) NoteFormatMode.MARKDOWN else NoteFormatMode.AUTO
+                }
             } else {
                 seed.formatMode
             }
@@ -188,7 +202,7 @@ internal fun NoteDetailPage(
                 color = noteColor ?: NoteColors.first(),
                 isPinned = notePinned ?: initialPinned,
                 isTopPinned = noteTopPinned ?: false,
-                isMarkdown = formatMode.resolvesToMarkdown(initialContent),
+                formatMode = formatMode,
                 folderId = noteFolderId ?: initialFolderId
             )
         )
@@ -215,13 +229,32 @@ internal fun NoteDetailPage(
     var nativeContentFocusRequest by remember(noteId, seed) { mutableStateOf(-1) }
     var nativeContentEditor by remember(noteId, seed) { mutableStateOf<NativeNoteEditText?>(null) }
     var nativeEditorScrollVersion by remember(noteId, seed) { mutableStateOf(0) }
+    // 光标位置写入的防抖任务：只在输入回调里读写，不参与组合读取，因此不会引起重组。
+    // 旧实现输入法每输入一个字符就写一次 SharedPreferences（onSelectionChanged 每键必回调）。
+    var selectionSaveJob by remember(noteId) { mutableStateOf<Job?>(null) }
+    // 从搜索列表打开笔记时的「定位到命中处」只做一次：编辑后回到预览不再把阅读位置拽回原命中点。
+    var initialCursorScrolled by remember(noteId, seed) { mutableStateOf(false) }
+    // 手动选择的显示格式：新建草稿在切换时可能还没有数据库 id，先挂起，拿到 id 后再落盘。
+    var pendingFormatOverride by remember(noteId, seed) { mutableStateOf<String?>(null) }
     val keyboard = LocalSoftwareKeyboardController.current
-    val markdownActive = formatMode.resolvesToMarkdown(content)
-    val previewUsesMarkdown = markdownActive || looksLikeMarkdown(content)
-    val folderName = folders.firstOrNull { it.id == selectedFolderId }?.name ?: "默认收藏夹"
+    // 预览是否按 Markdown 渲染，完全由格式模式决定：Markdown → 渲染；纯文本 → 不渲染；
+    // 自动 → 按内容特征识别（resolvesToMarkdown 内部只扫描一次）。
+    // 编辑态的语法提示另走一条「输入停顿后再识别」的路径（见下方 LaunchedEffect）：
+    // 自动模式下每敲一个字都对最多 2.4 万字符的正文重跑整套检测，是输入路径上最贵的开销；
+    // 提示晚 220ms 出现不影响任何保存 / 渲染结果，却能显著压低输入时的 CPU 占用。
+    var editSyntaxHintMarkdown by remember(noteId, seed) { mutableStateOf(formatMode.resolvesToMarkdown(content)) }
+    val previewUsesMarkdown = if (detailMode == DetailMode.PREVIEW) {
+        formatMode.resolvesToMarkdown(content)
+    } else {
+        editSyntaxHintMarkdown
+    }
+    LaunchedEffect(detailMode, formatMode, content) {
+        if (detailMode != DetailMode.EDIT) return@LaunchedEffect
+        if (formatMode == NoteFormatMode.AUTO) delay(220)
+        editSyntaxHintMarkdown = formatMode.resolvesToMarkdown(content)
+    }
     val characterCount = title.length + content.length
     val detailScrollState = rememberScrollState()
-    var pendingScrollRestore by remember(noteId, seed) { mutableStateOf<Int?>(null) }
 
     val activity = context as? Activity
     DisposableEffect(activity, detailMode, keepScreenOnWhileReading) {
@@ -269,12 +302,6 @@ internal fun NoteDetailPage(
                     nativeContentFocusRequest += 1
                 }
             }
-            pendingScrollRestore?.let { scrollPosition ->
-                // 焦点建立会触发文本控件的可见区域校正；下一帧再恢复预览态的阅读位置。
-                withFrameNanos { }
-                detailScrollState.scrollTo(scrollPosition)
-                pendingScrollRestore = null
-            }
         } else {
             keyboard?.hide()
         }
@@ -282,7 +309,6 @@ internal fun NoteDetailPage(
 
     fun enterEdit(target: InlineEditTarget, cursorPosition: Int? = null) {
         focusMode = false
-        if (detailMode == DetailMode.PREVIEW) pendingScrollRestore = detailScrollState.value
         if (target == InlineEditTarget.CONTENT) {
             requestedContentSelection = when {
                 cursorPosition != null -> TextRange(cursorPosition)
@@ -321,7 +347,8 @@ internal fun NoteDetailPage(
                         draftToSave.color,
                         draftToSave.isPinned,
                         draftToSave.isTopPinned,
-                        draftToSave.isMarkdown,
+                        // 存储标记在真正落库前按当前格式模式解析一次：输入回调（每个按键）不再做全文识别。
+                        draftToSave.formatMode.resolvesToMarkdown(draftToSave.content),
                         draftToSave.folderId,
                         draftCreatedAt
                     ).await()
@@ -360,13 +387,14 @@ internal fun NoteDetailPage(
         contentOverride: String = contentValue.text
     ) {
         // 在输入回调内保存最新值；即使用户立刻侧滑返回，保存队列也不会读取旧快照。
+        // 这里只记录格式模式（O(1)），Markdown 特征识别推迟到保存前再做一次。
         latestDraft = NoteDraftSnapshot(
             title = titleOverride,
             content = contentOverride,
             color = color,
             isPinned = pinned,
             isTopPinned = topPinned,
-            isMarkdown = formatMode.resolvesToMarkdown(contentOverride),
+            formatMode = formatMode,
             folderId = selectedFolderId
         )
         hasUserEdited = true
@@ -407,7 +435,7 @@ internal fun NoteDetailPage(
                     color = color,
                     isPinned = pinned,
                     isTopPinned = topPinned,
-                    isMarkdown = formatMode.resolvesToMarkdown(finalContent),
+                    formatMode = formatMode,
                     folderId = selectedFolderId
                 )
                 hasUserEdited = true
@@ -494,8 +522,28 @@ internal fun NoteDetailPage(
         }
     }
 
+    LaunchedEffect(savedNoteId) {
+        val pending = pendingFormatOverride ?: return@LaunchedEffect
+        if (savedNoteId > 0L) {
+            formatOverrideStore.save(savedNoteId, pending)
+            pendingFormatOverride = null
+        }
+    }
+
     LaunchedEffect(searchTotal) {
         if (searchTotal > 0 && searchActiveOrdinal >= searchTotal) searchActiveOrdinal = 0
+    }
+
+    // 进入专注阅读后提示 2.6 秒「轻点正文退出专注阅读」：旧版只靠系统返回退出，
+    // 顶栏被隐藏后界面上没有任何出口，不熟悉手势的用户会以为卡住。
+    LaunchedEffect(focusMode) {
+        if (focusMode) {
+            showFocusHint = true
+            delay(2_600)
+            showFocusHint = false
+        } else {
+            showFocusHint = false
+        }
     }
 
     fun moveSearchMatch(step: Int) {
@@ -509,7 +557,13 @@ internal fun NoteDetailPage(
         searchVisible = false
         searchQuery = ""
         searchActiveOrdinal = 0
+        // 命中总数随搜索栏一起归零：否则下次展开时在同一帧内会先闪一下上一次的「1/3」。
+        searchTotal = 0
     }
+
+    // 搜索状态是无键 remember；双栏内切换到另一篇笔记时，上一篇的关键词与命中序号会
+    // 原样带到下一篇（搜索栏仍展开）。笔记身份变化即收起搜索，保证搜索只属于当前这篇。
+    LaunchedEffect(noteId) { closeDetailSearch() }
 
     fun toggleDetailMode() {
         if (detailMode == DetailMode.PREVIEW) {
@@ -562,7 +616,8 @@ internal fun NoteDetailPage(
     val motion = motionSpec()
     val pageEnterAlpha by animateFloatAsState(
         targetValue = if (pageEntered) 1f else 0f,
-        animationSpec = tween(durationMillis = motion.medium, easing = motion.easing),
+        // 进入详情改用最短的状态反馈时长（fast）：淡入只负责把首帧接顺，内容越早完整可见越好。
+        animationSpec = tween(durationMillis = motion.fast, easing = motion.easing),
         label = "detail-enter-alpha"
     )
 
@@ -572,9 +627,13 @@ internal fun NoteDetailPage(
         topBar = {
             AnimatedVisibility(
                 visible = !focusMode,
-                enter = fadeIn(animationSpec = tween(motion.medium, easing = motion.easing)),
+                // 进出专注阅读时顶栏随高度展开/收起：旧实现只有淡入淡出，顶栏消失的瞬间
+                // 正文会向上跳一整条顶栏的高度；现在正文随顶栏平滑上移，不再瞬移。
+                enter = fadeIn(animationSpec = tween(motion.medium, easing = motion.easing)) +
+                    expandVertically(animationSpec = tween(motion.medium, easing = motion.easing), expandFrom = Alignment.Top),
                 // 退场统一走微反馈时长：收起比展开更快，符合「最快档」的节奏。
-                exit = fadeOut(animationSpec = tween(motion.micro, easing = motion.easing))
+                exit = fadeOut(animationSpec = tween(motion.micro, easing = motion.easing)) +
+                    shrinkVertically(animationSpec = tween(motion.micro, easing = motion.easing), shrinkTowards = Alignment.Top)
             ) {
             TopAppBar(
                 title = {},
@@ -621,7 +680,8 @@ internal fun NoteDetailPage(
                             },
                             modifier = Modifier.size(48.dp)
                         ) {
-                            Text("🔍", fontSize = 19.sp, color = MaterialTheme.colorScheme.onBackground)
+                            // 与列表页顶栏同一字形与字号：应用内搜索入口统一为单色线性符号。
+                            Text("⌕", fontSize = 24.sp, color = MaterialTheme.colorScheme.onBackground)
                         }
                     }
                     Box {
@@ -636,14 +696,43 @@ internal fun NoteDetailPage(
                                 )
                                 DropdownMenuItem(
                                     text = { Text("专注阅读") },
-                                    onClick = { focusMode = true; showDetailMenu = false }
+                                    onClick = {
+                                        // 专注阅读会隐藏顶栏与搜索栏：先把搜索收起并清空，
+                                        // 否则「第一次返回没反应、第二次才退出专注」（搜索态残留）。
+                                        closeDetailSearch()
+                                        focusMode = true
+                                        showDetailMenu = false
+                                    }
                                 )
                             }
+                            // 呈现 ⇄ 格式的直接切换：按「当前实际呈现」判定，而不是按存储标记。
+                            // 旧实现用 formatMode.next() 轮转（自动→Markdown→纯文本→自动）：
+                            //   · 纯文本笔记若正文像 Markdown，预览本来就按 Markdown 渲染，菜单却写
+                            //     「切换为 Markdown」，点了毫无变化；
+                            //   · 再点一次轮到「自动」，依然被判成 Markdown —— 连续两次都看不出效果。
                             DropdownMenuItem(
-                                text = { Text(if (markdownActive) "切换为纯文本" else "切换为 Markdown") },
+                                text = { Text(if (previewUsesMarkdown) "切换为纯文本" else "切换为 Markdown") },
                                 onClick = {
-                                    formatMode = formatMode.next()
-                                    markEdited()
+                                    val nextMode = if (previewUsesMarkdown) NoteFormatMode.PLAIN else NoteFormatMode.MARKDOWN
+                                    formatMode = nextMode
+                                    // 把这次显式选择记进本地偏好（优先于 isMarkdown）：否则重新打开笔记时
+                                    // 纯文本又会被内容识别拽回 Markdown，切换等于只在本次会话有效。
+                                    val override = if (nextMode == NoteFormatMode.PLAIN) {
+                                        NoteFormatOverrideStore.PLAIN
+                                    } else {
+                                        NoteFormatOverrideStore.MARKDOWN
+                                    }
+                                    if (savedNoteId > 0L) formatOverrideStore.save(savedNoteId, override)
+                                    else pendingFormatOverride = override
+                                    // 编辑态下原生输入框的最后一次输入可能还没回到 Compose 状态，
+                                    // 这里直接取原生文本作为草稿内容，避免这次格式切换顺带把最后一两个字写丢。
+                                    markEdited(
+                                        contentOverride = if (detailMode == DetailMode.EDIT) {
+                                            nativeContentEditor?.text?.toString() ?: content
+                                        } else {
+                                            content
+                                        }
+                                    )
                                     showDetailMenu = false
                                 }
                             )
@@ -655,10 +744,18 @@ internal fun NoteDetailPage(
                                 DropdownMenuItem(
                                     text = { Text("复制全文") },
                                     onClick = {
+                                        // 编辑态下原生输入框最后一次输入可能还没同步回 Compose 状态，
+                                        // 与导出同样先同步，避免复制内容少最后一个字。
+                                        val latestContent = if (detailMode == DetailMode.EDIT) {
+                                            syncNativeContentBeforePreview()
+                                            nativeContentEditor?.text?.toString() ?: content
+                                        } else {
+                                            content
+                                        }
                                         val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         val fullText = buildString {
                                             if (title.isNotBlank()) append(title.trimEnd()).append("\n\n")
-                                            append(content)
+                                            append(latestContent)
                                         }
                                         clipboard.setPrimaryClip(ClipData.newPlainText("安笺笔记", fullText))
                                         Toast.makeText(context, "已复制全文", Toast.LENGTH_SHORT).show()
@@ -667,7 +764,12 @@ internal fun NoteDetailPage(
                                 )
                                 DropdownMenuItem(
                                     text = { Text("复制到另一个收藏夹") },
-                                    onClick = { showCopyFolderPicker = true; showDetailMenu = false }
+                                    onClick = {
+                                        // 提前同步编辑器内容，选择器打开后的副本使用最新正文。
+                                        if (detailMode == DetailMode.EDIT) syncNativeContentBeforePreview()
+                                        showCopyFolderPicker = true
+                                        showDetailMenu = false
+                                    }
                                 )
                                 DropdownMenuItem(
                                     text = { Text("导出笔记") },
@@ -772,7 +874,8 @@ internal fun NoteDetailPage(
                 )
             }
             if (detailMode == DetailMode.EDIT) {
-                if (markdownActive) MarkdownSyntaxHint()
+                // 与预览同一判定：预览按 Markdown 渲染时，编辑态就给出语法提示。
+                if (previewUsesMarkdown) MarkdownSyntaxHint()
                 NativeNoteEditor(
                     value = contentValue,
                     externalModelKey = note?.let { it.id to it.updatedAt } ?: seed,
@@ -782,7 +885,14 @@ internal fun NoteDetailPage(
                     onViewReady = { nativeContentEditor = it },
                     onScrollChanged = { nativeEditorScrollVersion++ },
                     onSelectionChange = { start, end ->
-                        if (savedNoteId > 0L) positionStore.saveSelection(savedNoteId, start, end)
+                        val id = savedNoteId
+                        if (id > 0L) {
+                            selectionSaveJob?.cancel()
+                            selectionSaveJob = editorScope.launch {
+                                delay(400)
+                                positionStore.saveSelection(id, start, end)
+                            }
+                        }
                     },
                     onValueChange = { value ->
                         contentValue = value
@@ -797,9 +907,12 @@ internal fun NoteDetailPage(
                     onLinkClick = ::openPreviewLink,
                     onDoubleClickAt = { position -> enterEdit(InlineEditTarget.CONTENT, position) },
                     initialSourceOffset = initialContentCursor,
+                    initialScrollKey = note?.id ?: seed,
                     searchQuery = searchQuery,
                     searchActiveOrdinal = searchActiveOrdinal,
-                    onSearchMatchCountChange = { matchCount -> searchTotal = matchCount }
+                    onSearchMatchCountChange = { matchCount -> searchTotal = matchCount },
+                    // 专注阅读没有顶栏按钮：轻点正文空白处即可退出（普通预览下单击本就不做事）。
+                    onClick = { if (focusMode) focusMode = false }
                 )
             } else {
                 var plainTextLayout by remember(content) { mutableStateOf<TextLayoutResult?>(null) }
@@ -851,9 +964,11 @@ internal fun NoteDetailPage(
                     val target = layout.getLineTop(line).roundToInt()
                     detailScrollState.scrollTo((target - 96).coerceAtLeast(0))
                 }
-                LaunchedEffect(initialContentCursor, plainTextLayout, content) {
+                LaunchedEffect(initialContentCursor, plainTextLayout) {
                     val cursor = initialContentCursor ?: return@LaunchedEffect
+                    if (initialCursorScrolled) return@LaunchedEffect
                     val layout = plainTextLayout ?: return@LaunchedEffect
+                    initialCursorScrolled = true
                     val target = layout.getBoundingBox(cursor.coerceIn(0, content.length)).top.roundToInt()
                     detailScrollState.scrollTo((target - 96).coerceAtLeast(0))
                 }
@@ -871,7 +986,11 @@ internal fun NoteDetailPage(
                                 val link = plainTextLayout?.let { layout ->
                                     extractLinkAt(content, layout.getOffsetForPosition(offset))
                                 }
-                                if (link != null) openPreviewLink(link)
+                                when {
+                                    link != null -> openPreviewLink(link)
+                                    // 与 Markdown 预览一致：专注阅读下轻点纯文本正文退出专注。
+                                    focusMode -> focusMode = false
+                                }
                             },
                             onDoubleTap = { offset ->
                                 plainTextLayout?.let { layout ->
@@ -890,7 +1009,9 @@ internal fun NoteDetailPage(
                     nativeContentEditor?.let { editor ->
                         DraggableNativeEditorScrollbar(
                             editor = editor,
-                            scrollVersion = nativeEditorScrollVersion,
+                            // 传 lambda 而不是当前值：版本号在 Canvas 的绘制阶段才读取，
+                            // 原生编辑器每帧的滚动回调只触发滑条重绘，不再整页重组。
+                            scrollVersion = { nativeEditorScrollVersion },
                             thumbColor = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
                                 .align(Alignment.CenterEnd)
@@ -908,6 +1029,13 @@ internal fun NoteDetailPage(
                 }
             }
             }
+            // 专注阅读的退出提示浮在正文底部，只读绘制层动画（alpha/scale），不参与正文布局。
+            FocusExitHint(
+                visible = showFocusHint,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 28.dp)
+            )
         }
     }
     if (showFolderPicker) {
@@ -930,14 +1058,20 @@ internal fun NoteDetailPage(
             title = "复制到另一个收藏夹",
             onDismiss = { showCopyFolderPicker = false },
             onSelected = { folderId ->
+                // 编辑态以原生输入框的当前文本为准（可能有最后一次输入尚未回到 Compose 状态）。
+                val latestContent = if (detailMode == DetailMode.EDIT) {
+                    nativeContentEditor?.text?.toString() ?: content
+                } else {
+                    content
+                }
                 onCopyToFolder(
                     note.copy(
                         title = title,
-                        content = content,
+                        content = latestContent,
                         color = color,
                         isPinned = pinned,
                         isTopPinned = topPinned,
-                        isMarkdown = markdownActive,
+                        isMarkdown = formatMode.resolvesToMarkdown(latestContent),
                         folderId = folderId,
                         updatedAt = System.currentTimeMillis()
                     ),
@@ -953,6 +1087,8 @@ internal fun NoteDetailPage(
 internal class NativeNoteTitleEditText(context: Context) : EditText(context) {
     var applyingModelText: Boolean = false
     var appliedExternalModelKey: Any? = null
+    /** 已处理过的焦点请求序号（与正文编辑器的 lastFocusRequest 同一写法，不再借用 View.tag）。 */
+    var lastFocusRequest: Int = -1
 
     fun applyExternalModelText(modelText: String, modelKey: Any?) {
         applyingModelText = true
@@ -984,10 +1120,13 @@ internal fun NativeNoteTitleEditor(
                 setPadding(0, 0, 0, 0)
                 includeFontPadding = false
                 gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                // 与预览标题（28sp / headlineSmall）保持同一量级：编辑与预览切换时标题不再忽大忽小。
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
                 typeface = ResourcesCompat.getFont(viewContext, R.font.noto_sans_sc_semibold)
                 isSingleLine = true
                 inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                // 空标题时给出占位提示：旧版新笔记编辑态标题区是一片空白，看不到该在哪里写标题。
+                hint = "标题"
                 applyExternalModelText(value, externalModelKey)
                 addTextChangedListener(object : TextWatcher {
                     override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -1003,10 +1142,12 @@ internal fun NativeNoteTitleEditor(
                 view.applyExternalModelText(value, externalModelKey)
             }
             view.setTextColor(textColor.toArgb())
-            val lastRequest = view.getTag() as? Int ?: -1
-            if (focusRequest >= 0 && focusRequest != lastRequest) {
-                view.setTag(focusRequest)
+            // 占位文字用正文色的低透明度派生：随主题 / 深色模式自动变化，无需再传一个颜色参数。
+            view.setHintTextColor(textColor.copy(alpha = 0.36f).toArgb())
+            if (focusRequest >= 0 && focusRequest != view.lastFocusRequest) {
+                view.lastFocusRequest = focusRequest
                 view.requestFocus()
+                view.setSelection(view.length().coerceAtLeast(0))
                 view.post {
                     (view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
                         ?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
@@ -1229,9 +1370,9 @@ internal fun NativeNoteEditor(
         },
         update = { view ->
             onViewReady(view)
-                            view.onSelectionChange = latestOnSelectionChange
-                view.onScrollPositionChanged = latestOnScrollChanged
-                val viewText = view.text?.toString().orEmpty()
+            view.onSelectionChange = latestOnSelectionChange
+            view.onScrollPositionChanged = latestOnScrollChanged
+            val viewText = view.text?.toString().orEmpty()
 
             if (BuildConfig.DEBUG) {
                 Log.d(
@@ -1267,26 +1408,27 @@ internal fun NativeNoteEditor(
 @Composable
 internal fun DraggableNativeEditorScrollbar(
     editor: NativeNoteEditText,
-    scrollVersion: Int,
+    scrollVersion: () -> Int,
     thumbColor: Color,
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
     val thumbWidthPx = with(density) { 4.dp.toPx() }
     val thumbHeightPx = with(density) { 42.dp.toPx() }
-    val scrollRange = (editor.verticalScrollRange() - editor.verticalScrollExtent()).coerceAtLeast(0)
-    val canScroll = scrollRange > 0
     var dragging by remember(editor) { mutableStateOf(false) }
 
     Canvas(
         modifier = modifier
             .width(12.dp)
-            .pointerInput(editor, scrollRange) {
-                if (!canScroll) return@pointerInput
+            // 手势只按 editor 建键：可滚动范围在每次拖动时现读，正文变长 / 变短不会重启 pointerInput，
+            // 也不会因为组合期读到的旧范围而把滑块拖到错误位置（旧实现以 scrollRange 为 key）。
+            .pointerInput(editor) {
                 fun scrollToPointer(positionY: Float) {
+                    val range = (editor.verticalScrollRange() - editor.verticalScrollExtent()).coerceAtLeast(0)
+                    if (range <= 0) return
                     val trackHeight = (size.height - thumbHeightPx).coerceAtLeast(1f)
                     val fraction = (positionY - thumbHeightPx / 2f) / trackHeight
-                    editor.scrollTo(0, (fraction.coerceIn(0f, 1f) * scrollRange).roundToInt())
+                    editor.scrollTo(0, (fraction.coerceIn(0f, 1f) * range).roundToInt())
                 }
                 detectDragGestures(
                     onDragStart = { offset ->
@@ -1302,8 +1444,11 @@ internal fun DraggableNativeEditorScrollbar(
                 )
             }
     ) {
-        // 仅引用版本号以保证原生滚动回调触发后重新绘制滑条位置。
-        if (scrollVersion < 0 || !canScroll) return@Canvas
+        // 在绘制阶段读取版本号与可滚动范围：原生滚动回调只触发本 Canvas 重绘，不触发组合；
+        // 范围也在绘制时现读，全文变长后滑块立即按新范围定位，无需等一次整页重组。
+        scrollVersion()
+        val scrollRange = (editor.verticalScrollRange() - editor.verticalScrollExtent()).coerceAtLeast(0)
+        if (scrollRange <= 0) return@Canvas
         val scrollFraction = (editor.scrollY.toFloat() / scrollRange).coerceIn(0f, 1f)
         drawScrollbarThumb(
             color = thumbColor.copy(alpha = if (dragging) 0.72f else 0.52f),
@@ -1361,5 +1506,33 @@ internal fun DraggableDetailScrollbar(
             thumbWidth = thumbWidthPx,
             geometry = scrollbarThumbGeometry(size.height, thumbHeightPx, scrollFraction)
         )
+    }
+}
+
+/**
+ * 专注阅读的出口提示：进入后浮在正文底部两秒左右，提示「轻点正文退出专注阅读」。
+ * 只用 alpha / scale 的绘制层进出场，不改变正文布局，也不拦截任何指针事件（无点击处理）。
+ */
+@Composable
+private fun FocusExitHint(visible: Boolean, modifier: Modifier = Modifier) {
+    val motion = motionSpec()
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = fadeIn(animationSpec = tween(motion.fast, easing = motion.easing)) +
+            scaleIn(animationSpec = tween(motion.fast, easing = motion.easing), initialScale = 0.92f),
+        exit = fadeOut(animationSpec = tween(motion.micro, easing = motion.easing))
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.86f),
+            shape = RoundedCornerShape(50)
+        ) {
+            Text(
+                "轻点正文退出专注阅读",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.inverseOnSurface,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+            )
+        }
     }
 }

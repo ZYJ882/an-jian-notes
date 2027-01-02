@@ -34,6 +34,22 @@ class ImportSupportTest {
     }
 
     @Test
+    fun looksLikeMarkdown_fastPathDoesNotMissOrOverDetect() {
+        // 无任何语法触发字符的普通叙述：走快速排除，结果仍必须是纯文本。
+        assertFalse(looksLikeMarkdown("今天天气不错，去公园走了一圈，顺便买了两斤苹果。"))
+        // 含触发字符（= 与 -）但不成语法：仍要完整判定为纯文本。
+        assertFalse(looksLikeMarkdown("a = b 并且 c-d = e，版本 1.2.3"))
+        // 触发字符出现在 2.4 万字符取样窗口之后：与取样上限约定一致，不识别。
+        val filler = "普通文字。".repeat(5_000) // 25_000 字符，无触发字符
+        assertFalse(looksLikeMarkdown(filler + "\n\n# 标题"))
+        // 触发字符在窗口内：各类语法照常识别（快速排除不能漏判）。
+        val prefix = "普通文字。".repeat(2_000)
+        assertTrue(looksLikeMarkdown(prefix + "\n\n# 标题"))
+        assertTrue(looksLikeMarkdown(prefix + "\n\n```\ncode\n```"))
+        assertTrue(looksLikeMarkdown(prefix + "\n\n1. 第一项\n2. 第二项"))
+    }
+
+    @Test
     fun formatForFileName_usesMarkdownExtensionOrAutomaticDetection() {
         assertEquals(NoteFormatMode.MARKDOWN, formatForFileName("阅读清单.md"))
         assertEquals(NoteFormatMode.MARKDOWN, formatForFileName("README.MARKDOWN"))

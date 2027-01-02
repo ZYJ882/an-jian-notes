@@ -56,6 +56,11 @@ class NotePositionStore(context: Context) {
             .apply()
     }
 
+    /** 恢复备份后 id 空间整体重建：所有旧阅读位置 / 光标位置都可能落到另一篇笔记上，整表清空。 */
+    fun clear() {
+        preferences.edit().clear().apply()
+    }
+
     private fun readingKey(noteId: Long): String = "reading.$noteId"
     private fun selectionStartKey(noteId: Long): String = "selection_start.$noteId"
     private fun selectionEndKey(noteId: Long): String = "selection_end.$noteId"

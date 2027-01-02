@@ -8,11 +8,11 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationDrawerItem
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.anjiannotes.data.DEFAULT_FOLDER_ID
@@ -44,11 +45,17 @@ internal fun FolderNameDialog(onDismiss: () -> Unit, onConfirm: (String) -> Unit
                 value = name,
                 onValueChange = { name = it },
                 label = { Text("收藏夹名称") },
-                singleLine = true
+                singleLine = true,
+                // 键盘右下角直接提交：不用先收起键盘再点「创建」。
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (name.isNotBlank()) onConfirm(name) })
             )
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
-        confirmButton = { TextButton(onClick = { if (name.isNotBlank()) onConfirm(name) }) { Text("创建") } }
+        // 空名称时按钮置灰而不是可点却无反应：旧实现点了没有任何反馈，像是按钮坏了。
+        confirmButton = {
+            TextButton(onClick = { onConfirm(name) }, enabled = name.isNotBlank()) { Text("创建") }
+        }
     )
 }
 
@@ -151,12 +158,14 @@ internal fun FolderRenameDialog(
                 value = name,
                 onValueChange = { name = it },
                 label = { Text("收藏夹名称") },
-                singleLine = true
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (name.trim().isNotBlank()) onConfirm(name) })
             )
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         confirmButton = {
-            TextButton(onClick = { if (name.trim().isNotBlank()) onConfirm(name) }) { Text("保存") }
+            TextButton(onClick = { onConfirm(name) }, enabled = name.trim().isNotBlank()) { Text("保存") }
         }
     )
 }

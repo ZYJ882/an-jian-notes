@@ -2,6 +2,8 @@ package com.example.anjiannotes
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -81,9 +83,16 @@ import com.example.anjiannotes.ui.contentWidthCap
 import com.example.anjiannotes.ui.theme.AppearanceMode
 import com.example.anjiannotes.ui.theme.MotionLevel
 import com.example.anjiannotes.ui.theme.NoteFont
+import com.example.anjiannotes.ui.theme.motionSpec
 import java.io.File
 import java.util.Date
 import kotlinx.coroutines.launch
+
+/** 自定义字体写入私有目录的文件名前缀（带时间戳，确保每次导入都是新路径）。 */
+private const val CUSTOM_FONT_PREFIX = "custom_note_font_"
+
+/** 自定义字体文件大小上限：24MB，足够覆盖常见中文 .ttf / .otf。 */
+private const val MAX_CUSTOM_FONT_BYTES = 24L * 1024 * 1024
 
 
 /**
@@ -128,6 +137,7 @@ internal fun SettingsPage(
     onWebDavClick: () -> Unit,
     webDavConfigured: Boolean
 ) {
+    var showAbout by remember { mutableStateOf(false) }
     SettingsPageScaffold(title = "设置", onBack = onBack) { padding ->
         val compact = rememberIsWatchWindow()
         // 宽屏内容封顶居中：设置项不横贯平板；手机竖屏与手表不封顶，布局不变。
@@ -204,11 +214,25 @@ internal fun SettingsPage(
             SettingsGroup(
                 title = "关于",
                 items = listOf(
-                    SettingsEntry("i", "安装", "安笺 ${BuildConfig.VERSION_NAME} · 离线笔记", onClick = {})
+                    // 旧实现这一行挂着空回调：带「›」的整行点了没有任何反应。现在打开说明对话框。
+                    SettingsEntry("i", "安笺", "版本 ${BuildConfig.VERSION_NAME} · 离线笔记", onClick = { showAbout = true })
                 )
             )
             }
         }
+    }
+    if (showAbout) {
+        AlertDialog(
+            onDismissRequest = { showAbout = false },
+            title = { Text("安笺") },
+            text = {
+                Text(
+                    "版本 ${BuildConfig.VERSION_NAME}\n\n" +
+                        "本地离线笔记：笔记只保存在这台设备上，联网仅用于你主动配置的 WebDAV 增量备份。"
+                )
+            },
+            confirmButton = { TextButton(onClick = { showAbout = false }) { Text("知道了") } }
+        )
     }
 }
 
@@ -225,14 +249,40 @@ internal fun AppearanceSettingsPage(
 ) {
     SettingsPageScaffold(title = "外观", onBack = onBack) { padding ->
         val context = LocalContext.current
+        var fontImportError by remember { mutableStateOf<String?>(null) }
         val fontPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             uri ?: return@rememberLauncherForActivityResult
-            runCatching {
-                val target = File(context.filesDir, "custom_note_font.ttf")
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    target.outputStream().use { output -> input.copyTo(output) }
-                } ?: error("无法读取字体文件")
-                onCustomFontPath(target.absolutePath)
+            // 每次导入都写入带时间戳的新文件名：旧实现固定写 custom_note_font.ttf，
+            // 覆盖后 Compose 的 remember(font, customPath) 与系统 Typeface 缓存都按路径命中，
+            // 「重新导入字体」要等应用重启才生效。
+            val target = File(context.filesDir, "$CUSTOM_FONT_PREFIX${System.currentTimeMillis()}.ttf")
+            val outcome = runCatching {
+                val input = context.contentResolver.openInputStream(uri) ?: error("无法读取字体文件")
+                var copied = 0L
+                input.use { source ->
+                    target.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            val count = source.read(buffer)
+                            if (count <= 0) break
+                            copied += count
+                            // 字体整包复制进私有目录：限定上限，避免误选超大文件把存储与内存打满。
+                            check(copied <= MAX_CUSTOM_FONT_BYTES) { "字体文件过大，请选择 24MB 以内的 .ttf / .otf 文件" }
+                            output.write(buffer, 0, count)
+                        }
+                    }
+                }
+                target.absolutePath
+            }
+            outcome.onSuccess { path ->
+                fontImportError = null
+                // 新字体已就绪，清掉此前导入的旧字体文件（同前缀的其他文件）。
+                context.filesDir.listFiles { file -> file.name.startsWith(CUSTOM_FONT_PREFIX) && file.absolutePath != path }
+                    ?.forEach { stale -> runCatching { stale.delete() } }
+                onCustomFontPath(path)
+            }.onFailure { error ->
+                runCatching { if (target.exists()) target.delete() }
+                fontImportError = error.message ?: "字体导入失败，请换一个 .ttf / .otf 文件"
             }
         }
         // 宽屏内容封顶居中：外观选项不横贯平板；手机竖屏与手表不封顶，布局不变。
@@ -304,6 +354,14 @@ internal fun AppearanceSettingsPage(
             TextButton(onClick = { fontPicker.launch(arrayOf("font/ttf", "font/otf", "application/octet-stream")) }) {
                 Text("重新导入字体")
             }
+            // 导入失败此前被 runCatching 静默吞掉，用户点了没反应；现在把原因明确写在按钮下方。
+            fontImportError?.let { message ->
+                Text(
+                    message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
             }
         }
     }
@@ -360,15 +418,31 @@ internal fun AppearanceOption(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    // 选中态（主题 / 字体 / 动效档位）用颜色过渡：切换档位时底色与描边平滑跟随，不重新布局。
+    val motion = motionSpec()
+    val containerColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.76f)
+        else MaterialTheme.colorScheme.surface,
+        animationSpec = tween(motion.fast, easing = motion.easing),
+        label = "appearance-option-container"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.32f)
+        else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.26f),
+        animationSpec = tween(motion.fast, easing = motion.easing),
+        label = "appearance-option-border"
+    )
+    val badgeColor by animateColorAsState(
+        targetValue = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+        else MaterialTheme.colorScheme.surfaceVariant,
+        animationSpec = tween(motion.fast, easing = motion.easing),
+        label = "appearance-option-badge"
+    )
     Surface(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
         shape = MaterialTheme.shapes.medium,
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.76f) else MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            1.dp,
-            if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.32f)
-            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.26f)
-        )
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -376,7 +450,7 @@ internal fun AppearanceOption(
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Surface(
-                color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant,
+                color = badgeColor,
                 shape = CircleShape,
                 modifier = Modifier.size(40.dp)
             ) {
@@ -784,7 +858,7 @@ internal fun WebDavRestorePreviewDialog(
         text = {
             // 复用全局 ThreadLocal 格式化器：SimpleDateFormat 非线程安全且构造成本高，
             // 直接在字符串模板里 new 会让该对话框每次重组都重复分配。
-            Text("备份时间：${NoteDateFormatter.get().format(Date(remote.updatedAt))}\n笔记：${remote.snapshot.notes.size} 条\n收藏夹：${remote.snapshot.folders.size} 个\n\n恢复将替换当前本地数据。远程文件已完成完整性校验。")
+            Text("备份时间：${requireNotNull(NoteDateFormatter.get()).format(Date(remote.updatedAt))}\n笔记：${remote.snapshot.notes.size} 条\n收藏夹：${remote.snapshot.folders.size} 个\n\n恢复将替换当前本地数据。远程文件已完成完整性校验。")
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
         confirmButton = { TextButton(onClick = onConfirm) { Text("确认恢复") } }
@@ -1078,7 +1152,9 @@ internal fun NoteSearchBar(
     modifier: Modifier = Modifier
 ) {
     val focusRequester = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+    // 搜索栏在首帧组合完成后才挂载焦点节点；极端时机下请求焦点会抛 IllegalStateException，
+    // 这里只「尽力聚焦」，失败时用户手动点输入框即可，不应让整页崩溃。
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
     val compact = rememberIsWatchWindow()
     val navButtonSize = if (compact) 36.dp else 40.dp
     Row(
@@ -1090,7 +1166,7 @@ internal fun NoteSearchBar(
             .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = if (compact) 4.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text("🔍", fontSize = 16.sp, modifier = Modifier.padding(end = 8.dp))
+        Text("⌕", fontSize = 20.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(end = 8.dp))
         BasicTextField(
             value = query,
             onValueChange = onQueryChange,

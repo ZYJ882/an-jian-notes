@@ -5,6 +5,7 @@ import androidx.room.Room
 import com.example.anjiannotes.data.AppSortingPreferences
 import com.example.anjiannotes.data.FolderSelectionPreferences
 import com.example.anjiannotes.data.NotePositionStore
+import com.example.anjiannotes.data.NoteFormatOverrideStore
 import com.example.anjiannotes.data.NoteListPositionStore
 import com.example.anjiannotes.data.NotesDatabase
 import com.example.anjiannotes.data.WebDavBackupClient
@@ -27,6 +28,7 @@ class AnJianApplication : Application() {
     val appSortingPreferences: AppSortingPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { AppSortingPreferences(this) }
     val notePositionStore: NotePositionStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { NotePositionStore(this) }
     val noteListPositionStore: NoteListPositionStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { NoteListPositionStore(this) }
+    val noteFormatOverrideStore: NoteFormatOverrideStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { NoteFormatOverrideStore(this) }
     val webDavConfigStore: WebDavConfigStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { WebDavConfigStore(this) }
     val webDavBackupClient: WebDavBackupClient by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { WebDavBackupClient(this) }
 
@@ -55,11 +57,14 @@ class AnJianApplication : Application() {
                 fontPreferences.font.value
                 fontPreferences.customPath.value
                 motionPreferences.level.value
-                readingPreferences.keepScreenOn.value
+                readingPreferences.warmUp()
                 folderSelectionPreferences.load()
                 appSortingPreferences.loadNoteListByRecentOpen()
-                webDavConfigStore.load()
+                // WebDAV 配置不在这里预热：它存的是 AndroidKeyStore 加密数据，load() 会在后台
+                // 做一次完整解密（首次还要生成密钥），而 NotesViewModel 初始化时本就会再读一遍。
+                // 冷启动预热两遍属于重复的 CPU / 电量开销，这里去掉，只保留 ViewModel 的那一次。
                 notePositionStore.warmUp()
+                noteFormatOverrideStore.warmUp()
                 noteListPositionStore.warmUp()
             }
         }

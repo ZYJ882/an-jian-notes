@@ -19,6 +19,15 @@ class SearchSupportTest {
     }
 
     @Test
+    fun escapeLikePattern_escapesWildcardsAndEscapeCharacter() {
+        // 搜索词里的 % 与 _ 必须按字面匹配：旧实现直接拼进 LIKE，搜 % 会列出全部笔记。
+        assertEquals("100\\%", escapeLikePattern("100%"))
+        assertEquals("a\\_b", escapeLikePattern("a_b"))
+        assertEquals("c\\\\d", escapeLikePattern("c\\d"))
+        assertEquals("普通关键词", escapeLikePattern("普通关键词"))
+    }
+
+    @Test
     fun matchesSearchTerms_requiresEveryTerm() {
         assertTrue(meetingNote.matchesSearchTerms(parseSearchTerms("项目 发布")))
         assertTrue(meetingNote.matchesSearchTerms(parseSearchTerms("会议，负责人")))
