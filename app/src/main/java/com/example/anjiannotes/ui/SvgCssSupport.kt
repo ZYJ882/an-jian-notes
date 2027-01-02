@@ -3,45 +3,79 @@ package com.example.anjiannotes.ui
 /**
  * AndroidSVG 1.4 的 CSS 兼容预处理（纯 Kotlin，可 JVM 单测）。
  *
- * 背景：AndroidSVG 1.4 的 CSS 解析器（CSSParser）不支持 CSS 自定义属性（`--x: …` / `var(--x)`），
+ * 背景一：AndroidSVG 1.4 的 CSS 解析器（CSSParser）不支持 CSS 自定义属性（`--x: …` / `var(--x)`），
  * 遇到 `:root { --bg: #fff; … }` 时它的 `nextIdentifier()` 无法识别 `--bg`，直接抛
  * 「Expected ':'」并终止整个样式表解析——后面的 `.panel { fill: var(--panel) }` 等规则全部丢失，
  * 所有图形回落到 SVG 默认的黑色填充（文字也是默认黑色，看起来就是「整块纯黑」）。
  * 另外它也不认识 `@media (prefers-color-scheme: dark)`（带特性查询的 @media 会让解析器抛错并提前终止），
  * 以及 `:is()` / `:where()` / `::before` 等 Selectors 4 伪类（同样抛错终止）。
  *
- * 本预处理在交给 AndroidSVG 之前做三件事：
- * 1. 收集并移除自定义属性声明，把 `var(--x[, fallback])` 递归展开成实际值；无法解析的变量
- *    用主题对应的中性色兜底（浅色主题深灰、深色主题浅灰），而不是让声明失效变黑。
+ * 背景二：AI 生成的图示 SVG 常常只写 `fill: var(--card)`、`fill: var(--node-text)`、
+ * 甚至 `class="node-bg c-blue"` 而**不附带变量 / `.c-blue` 的定义**——这些定义原本来自宿主网页的
+ * 主题样式表。直接渲染时所有 `var()` 无法解析，图形要么变黑、要么全部落到同一个兜底色。
+ *
+ * 本预处理在交给 AndroidSVG 之前做四件事：
+ * 1. 收集并移除自定义属性声明，把 `var(--x[, fallback])` 递归展开成实际值；变量在 SVG 内没有定义时，
+ *    按变量名的语义给出内置主题色（如 `--card` → 卡片底色、`--foreground` → 正文色、`--border` → 描边色、
+ *    `--viz-series-N` → 第 N 个系列色、`--node-text` → 节点上的白字……），深浅色主题各一套。
  * 2. 处理 `@media`：`prefers-color-scheme` 按当前应用主题保留 / 丢弃对应分支（SVG 跟随应用深浅色）；
  *    `print` 丢弃；其余特性查询（无法求值）保留内容；`@supports` / `@keyframes` / `@font-face`
  *    等 AndroidSVG 无法求值或会跳过的 at-rule 整条丢弃。
  * 3. 丢弃选择器里含 AndroidSVG 不支持的伪类 / 伪元素的规则，避免一条坏选择器把整个样式表带崩。
+ * 4. 页面里引用了、但样式表没有定义的颜色类名（`c-blue`、`c-teal`、`bg-green-500`、`node-red` …）
+ *    按颜色名补一条 `.类名{fill:颜色}` 规则（追加在样式表末尾，优先级高于 `.node-bg` 这类基础规则）。
  *
- * 输出是规范化后的 `<style>`（已展开变量、已清理非法结构）与替换过 `var()` 的文档其余部分。
+ * 输出是规范化后的 `<style>`（已展开变量、已清理非法结构、已补齐颜色类）与替换过 `var()` 的文档其余部分。
  */
 internal object SvgCssSupport {
 
     private val StyleBlockPattern = Regex("""<style\b([^>]*)>([\s\S]*?)</style\s*>""", RegexOption.IGNORE_CASE)
     private val CssCommentPattern = Regex("""/\*[\s\S]*?\*/""")
     private val StyleAttributePattern = Regex("""style\s*=\s*"([^"]*)"""", RegexOption.IGNORE_CASE)
+    private val ClassAttributePattern = Regex("""class\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+    private val ClassSelectorPattern = Regex("""\.([A-Za-z_][A-Za-z0-9_-]*)""")
 
     /**
-     * 预处理 SVG 源码；[darkTheme] 决定 `prefers-color-scheme` 选哪一支以及缺失变量的兜底色。
-     * 不含 `<style>` 也不含 `var(` 的 SVG 原样返回（零开销快路径）。
+     * 预处理 SVG 源码；[darkTheme] 决定 `prefers-color-scheme` 选哪一支，以及未定义变量 / 无法解析颜色的
+     * 主题配色（浅色用浅底深字、深色用深底浅字）。
      */
     fun prepareSvg(svg: String, darkTheme: Boolean): String {
         if (svg.isEmpty()) return svg
-        val fallbackColor = fallbackColorFor(darkTheme)
+        val neutral = neutralFallback(darkTheme)
+        val fallbackFor: (String) -> String = { name -> defaultVariableValue(name, darkTheme) }
         val vars = LinkedHashMap<String, String>()
 
         var result = svg
-        if (result.contains("<style", ignoreCase = true)) {
-            result = StyleBlockPattern.replace(result) { match ->
-                val attributes = match.groupValues[1]
-                val content = match.groupValues[2]
-                val processed = CssProcessor(darkTheme, vars).process(content)
-                "<style$attributes>$processed</style>"
+        val styleMatches = StyleBlockPattern.findAll(svg).toList()
+        if (styleMatches.isNotEmpty()) {
+            val processed = styleMatches.map { match ->
+                CssProcessor(darkTheme, vars).process(match.groupValues[2])
+            }.toMutableList()
+            // 补齐「引用了但没定义」的颜色类（如 c-blue / c-teal / c-gray）
+            val extraRules = buildMissingColorClassRules(svg, processed)
+            if (extraRules.isNotEmpty()) {
+                processed[processed.lastIndex] = processed.last() + extraRules
+            }
+            val rebuilt = StringBuilder()
+            var cursor = 0
+            styleMatches.forEachIndexed { index, match ->
+                rebuilt.append(svg, cursor, match.range.first)
+                rebuilt.append("<style").append(match.groupValues[1]).append('>')
+                    .append(processed[index]).append("</style>")
+                cursor = match.range.last + 1
+            }
+            rebuilt.append(svg, cursor, svg.length)
+            result = rebuilt.toString()
+        } else if (svg.contains("class", ignoreCase = true)) {
+            // 没有 <style> 但 class 里引用了颜色名（如 <rect class="c-blue">）：补一个样式块
+            val extraRules = buildMissingColorClassRules(svg, emptyList())
+            if (extraRules.isNotEmpty()) {
+                val closeIndex = svg.lastIndexOf("</svg", ignoreCase = true)
+                result = if (closeIndex >= 0) {
+                    svg.substring(0, closeIndex) + "<style>$extraRules</style>" + svg.substring(closeIndex)
+                } else {
+                    svg
+                }
             }
         }
 
@@ -69,9 +103,9 @@ internal object SvgCssSupport {
                             changed = true
                             continue
                         }
-                        var value = resolveSvgVars(rawValue, vars, fallbackColor)
+                        var value = resolveSvgVars(rawValue, vars, fallbackFor)
                         if (isColorProperty(name)) {
-                            val normalized = normalizeSvgColor(value) ?: fallbackColor
+                            val normalized = normalizeSvgColor(value) ?: neutral
                             if (normalized != value) changed = true
                             value = normalized
                         }
@@ -83,16 +117,149 @@ internal object SvgCssSupport {
             }
         }
 
-        // 文档其余位置的 var()（fill="var(--x)" 等）统一展开
+        // 文档其余位置的 var()（fill="var(--x)"、stroke="var(--viz-series-1)" 等）统一展开
         if (result.contains("var(", ignoreCase = true)) {
-            result = resolveSvgVars(result, vars, fallbackColor)
+            result = resolveSvgVars(result, vars, fallbackFor)
         }
         // 呈现属性里的颜色写法（fill / stroke / color / stop-color …）：规范化 rgb()/hsl() 斜杠语法，
         // 把 oklch() / color-mix() 等 AndroidSVG 解析不了的值换成主题中性色，避免回落成黑色。
-        return normalizeColorAttributes(result, fallbackColor)
+        return normalizeColorAttributes(result, neutral)
     }
 
-    private fun fallbackColorFor(darkTheme: Boolean): String = if (darkTheme) "#E2E8F0" else "#334155"
+    // —— 主题色：SVG 内没有定义的变量按名字给语义默认值 ——
+
+    private val LightTokens: Map<String, String> = mapOf(
+        "background" to "#f8fafc", "bg" to "#f8fafc", "page" to "#f8fafc", "canvas" to "#f8fafc",
+        "foreground" to "#0f172a", "fg" to "#0f172a", "text" to "#0f172a", "ink" to "#0f172a",
+        "card" to "#ffffff", "panel" to "#ffffff", "surface" to "#ffffff", "popover" to "#ffffff",
+        "card-foreground" to "#0f172a", "popover-foreground" to "#0f172a",
+        "muted" to "#f1f5f9", "muted-foreground" to "#64748b", "muted-fg" to "#64748b",
+        "border" to "#e2e8f0", "outline" to "#e2e8f0", "divider" to "#e2e8f0",
+        "primary" to "#6366f1", "primary-foreground" to "#ffffff",
+        "secondary" to "#e2e8f0", "secondary-foreground" to "#0f172a",
+        "accent" to "#6366f1", "accent-foreground" to "#ffffff",
+        "destructive" to "#ef4444", "error" to "#ef4444", "danger" to "#ef4444",
+        "success" to "#16a34a", "warning" to "#d97706", "info" to "#2563eb", "ring" to "#6366f1"
+    )
+
+    private val DarkTokens: Map<String, String> = mapOf(
+        "background" to "#0f172a", "bg" to "#0f172a", "page" to "#0f172a", "canvas" to "#0f172a",
+        "foreground" to "#e2e8f0", "fg" to "#e2e8f0", "text" to "#e2e8f0", "ink" to "#e2e8f0",
+        "card" to "#1e293b", "panel" to "#1e293b", "surface" to "#1e293b", "popover" to "#1e293b",
+        "card-foreground" to "#e2e8f0", "popover-foreground" to "#e2e8f0",
+        "muted" to "#334155", "muted-foreground" to "#94a3b8", "muted-fg" to "#94a3b8",
+        "border" to "#334155", "outline" to "#334155", "divider" to "#334155",
+        "primary" to "#818cf8", "primary-foreground" to "#ffffff",
+        "secondary" to "#334155", "secondary-foreground" to "#e2e8f0",
+        "accent" to "#818cf8", "accent-foreground" to "#ffffff",
+        "destructive" to "#f87171", "error" to "#f87171", "danger" to "#f87171",
+        "success" to "#4ade80", "warning" to "#fbbf24", "info" to "#60a5fa", "ring" to "#818cf8"
+    )
+
+    /** 图表系列色（`--viz-series-1`、`--series-2`、`--chart-3` …）：蓝、青、紫、琥珀、绿、玫红、天蓝、草绿。 */
+    private val SeriesColors: List<String> = listOf(
+        "#2563eb", "#0d9488", "#7c3aed", "#d97706", "#16a34a", "#db2777", "#0891b2", "#65a30d"
+    )
+    private val SeriesPattern = Regex("""(?:series|chart|cat)[-_]?(\d+)""")
+
+    /** 未定义变量 / 无法解析颜色的最终中性兜底（浅色深灰、深色浅灰）。 */
+    private fun neutralFallback(darkTheme: Boolean): String = if (darkTheme) "#94a3b8" else "#64748b"
+
+    /**
+     * SVG 内部没有定义的 CSS 变量 → 按变量名语义给出主题默认值。
+     * 覆盖常见设计系统（shadcn / Tailwind 风格）的 token 名与图示里常见的 `viz-series-N` / `node-*` 命名。
+     */
+    private fun defaultVariableValue(rawName: String, darkTheme: Boolean): String {
+        val name = rawName.trim().lowercase().removePrefix("--")
+        if (name.isEmpty()) return neutralFallback(darkTheme)
+        val palette = if (darkTheme) DarkTokens else LightTokens
+        palette[name]?.let { return it }
+        // 图表系列色：--viz-series-1、--series-2、--chart-3、--cat-1…
+        SeriesPattern.find(name)?.let { match ->
+            val index = match.groupValues[1].toIntOrNull()?.minus(1) ?: 0
+            return SeriesColors[Math.floorMod(index, SeriesColors.size)]
+        }
+        val textColor = palette.getValue("foreground")
+        val surfaceColor = palette.getValue("card")
+        val borderColor = palette.getValue("border")
+        val mutedText = palette.getValue("muted-foreground")
+        return when {
+            // 着色节点 / 标签上的文字：白字（深色主题下彩色节点上的白字同样清晰）
+            name.contains("node") && name.contains("text") -> "#ffffff"
+            name.contains("muted") -> mutedText
+            name.contains("border") || name.contains("stroke") || name.contains("outline") || name.contains("divider") -> borderColor
+            name.contains("text") || name.contains("foreground") || name == "fg" || name.endsWith("-fg") || name == "color" || name == "ink" -> textColor
+            name.contains("series") || name.contains("chart") -> SeriesColors[0]
+            name.contains("primary") || name.contains("accent") || name.contains("brand") -> palette.getValue("primary")
+            name.contains("success") || name.contains("green") -> palette.getValue("success")
+            name.contains("warning") || name.contains("amber") -> palette.getValue("warning")
+            name.contains("error") || name.contains("danger") || name.contains("red") -> palette.getValue("destructive")
+            name.contains("bg") || name.contains("background") || name.contains("fill") ||
+                name.contains("surface") || name.contains("card") || name.contains("panel") || name.contains("node") -> surfaceColor
+            name.contains("shadow") -> if (darkTheme) "#000000" else "#0f172a"
+            else -> neutralFallback(darkTheme)
+        }
+    }
+
+    // —— 缺省颜色类补齐（c-blue / c-teal / node-red / bg-green-500 …）——
+
+    private val ColorNamePalette: Map<String, String> = mapOf(
+        "blue" to "#3b82f6", "teal" to "#14b8a6", "cyan" to "#06b6d4", "sky" to "#0ea5e9",
+        "indigo" to "#6366f1", "violet" to "#8b5cf6", "purple" to "#a855f7", "fuchsia" to "#d946ef",
+        "pink" to "#ec4899", "rose" to "#f43f5e", "red" to "#ef4444", "orange" to "#f97316",
+        "amber" to "#f59e0b", "yellow" to "#eab308", "lime" to "#84cc16", "green" to "#22c55e",
+        "emerald" to "#10b981", "slate" to "#64748b", "gray" to "#6b7280", "grey" to "#6b7280",
+        "zinc" to "#71717a", "neutral" to "#737373", "stone" to "#78716c", "brown" to "#92400e",
+        "white" to "#ffffff", "black" to "#111827"
+    )
+
+    private val ClassColorPrefixes = listOf(
+        "c-", "color-", "fill-", "bg-", "node-", "badge-", "tag-", "chip-", "dot-", "line-", "stroke-", "text-"
+    )
+
+    /** `c-blue` / `c-teal-500` / `node-purple` / `bg-green-100` → 颜色；不是颜色类返回 null。 */
+    private fun colorForClassName(token: String): String? {
+        val lower = token.lowercase()
+        val candidates = ArrayList<String>(3)
+        candidates.add(lower)
+        for (prefix in ClassColorPrefixes) {
+            if (lower.startsWith(prefix)) candidates.add(lower.removePrefix(prefix))
+        }
+        val dash = lower.lastIndexOf('-')
+        if (dash >= 0) candidates.add(lower.substring(dash + 1))
+        for (candidate in candidates) {
+            val base = candidate.substringBefore('-')
+            ColorNamePalette[base]?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * 页面 class 属性引用了、但样式表没有定义的颜色类，补 `.类名{fill:颜色}` 规则。
+     * 追加在最后一个 `<style>` 的末尾：同等优先级的规则里后出现的生效，能覆盖 `.node-bg { fill: … }`
+     * 这类基础规则（例如 `<rect class="node-bg c-teal">` 最终显示为青色填充）。
+     */
+    private fun buildMissingColorClassRules(svg: String, processedCss: List<String>): String {
+        val defined = HashSet<String>()
+        for (css in processedCss) {
+            for (match in ClassSelectorPattern.findAll(css)) defined.add(match.groupValues[1])
+        }
+        val documentWithoutStyle = StyleBlockPattern.replace(svg, " ")
+        val referenced = LinkedHashSet<String>()
+        for (match in ClassAttributePattern.findAll(documentWithoutStyle)) {
+            for (token in match.groupValues[1].split(' ', '\t', '\n', '\r')) {
+                if (token.isNotEmpty()) referenced.add(token)
+            }
+        }
+        val extra = StringBuilder()
+        for (token in referenced) {
+            if (token in defined) continue
+            if (!token.all { it.isLetterOrDigit() || it == '-' || it == '_' }) continue
+            val color = colorForClassName(token) ?: continue
+            extra.append('.').append(token).append("{fill:").append(color).append('}')
+        }
+        return extra.toString()
+    }
 
     // —— 样式表处理器 ——
 
@@ -102,7 +269,8 @@ internal object SvgCssSupport {
         private val darkTheme: Boolean,
         private val vars: MutableMap<String, String>
     ) {
-        private val fallbackColor = fallbackColorFor(darkTheme)
+        private val neutral = neutralFallback(darkTheme)
+        private val fallbackFor: (String) -> String = { name -> defaultVariableValue(name, darkTheme) }
 
         fun process(css: String): String {
             val cleaned = cleanCss(css)
@@ -114,18 +282,18 @@ internal object SvgCssSupport {
                     if (name.startsWith("--")) vars[name] = value
                 }
             }
-            // 第二遍：过滤不支持的选择器、移除自定义属性声明、展开 var()
+            // 第二遍：过滤不支持的选择器、移除自定义属性声明、展开 var()、规范化颜色
             val output = StringBuilder()
             for (rule in rules) {
                 if (!isSupportedSelector(rule.selector)) continue
                 val kept = ArrayList<String>()
                 for ((name, rawValue) in rule.declarations) {
                     if (name.startsWith("--")) continue
-                    var value = resolveSvgVars(rawValue, vars, fallbackColor)
+                    var value = resolveSvgVars(rawValue, vars, fallbackFor)
                     if (isColorProperty(name)) {
                         // 颜色值规范化：现代语法（rgb 空格 / 斜杠）转成 AndroidSVG 认识的形式，
                         // oklch()/color-mix() 等无法解析的值用主题中性色兜底（否则回落成黑色）
-                        value = normalizeSvgColor(value) ?: fallbackColor
+                        value = normalizeSvgColor(value) ?: neutral
                     }
                     if (value.isNotBlank()) kept.add("$name:$value")
                 }
@@ -332,7 +500,7 @@ internal object SvgCssSupport {
             alpha = body.substring(slash + 1).trim()
             body = body.substring(0, slash).trim()
         }
-        val parts = body.split(Regex("[,\\s]+")).filter { it.isNotBlank() }
+        val parts = body.split(WhitespaceOrCommaPattern).filter { it.isNotBlank() }
         if (parts.size != 3) return null
         if (parts.any { !NumberPattern.matches(it) }) return null
         if (alpha != null) {
@@ -347,13 +515,15 @@ internal object SvgCssSupport {
         return "$prefix(${parts[0]},${parts[1]},${parts[2]})"
     }
 
+    private val WhitespaceOrCommaPattern = Regex("""[,\s]+""")
+
     /** 规范化文档里的呈现属性颜色（fill="…" / stroke="…" 等）。 */
-    private fun normalizeColorAttributes(svg: String, fallbackColor: String): String {
+    private fun normalizeColorAttributes(svg: String, neutral: String): String {
         if (!ColorAttributePattern.containsMatchIn(svg)) return svg
         return ColorAttributePattern.replace(svg) { match ->
             val name = match.groupValues[1]
             val raw = match.groupValues[2]
-            val normalized = normalizeSvgColor(raw) ?: fallbackColor
+            val normalized = normalizeSvgColor(raw) ?: neutral
             if (normalized == raw) match.value else "$name=\"$normalized\""
         }
     }
@@ -422,11 +592,16 @@ internal object SvgCssSupport {
 
     /**
      * 递归展开 `var(--name[, fallback])`：
-     * - 找到变量 → 用其值（值里可能仍是 var()，继续递归）；
-     * - 找不到但有 fallback → 用 fallback；
-     * - 都没有 → 用 [fallbackColor] 兜底（避免整条声明失效回落到黑色）。
+     * - 变量在 SVG 内已定义 → 用其值（值里可能仍是 var()，继续递归）；
+     * - 未定义但有 fallback → 用 fallback；
+     * - 都没有 → 用 [fallbackFor] 按变量名给出的主题默认色（不再是单一深灰）。
      */
-    private fun resolveSvgVars(input: String, vars: Map<String, String>, fallbackColor: String, depth: Int = 0): String {
+    private fun resolveSvgVars(
+        input: String,
+        vars: Map<String, String>,
+        fallbackFor: (String) -> String,
+        depth: Int = 0
+    ): String {
         if (depth > 8 || !input.contains("var(", ignoreCase = true)) return input
         val output = StringBuilder()
         var index = 0
@@ -449,9 +624,9 @@ internal object SvgCssSupport {
             val fallback = if (comma >= 0) inside.substring(comma + 1).trim() else null
             val defined = vars[name]
             val value = when {
-                defined != null -> resolveSvgVars(defined, vars, fallbackColor, depth + 1)
-                fallback != null -> resolveSvgVars(fallback, vars, fallbackColor, depth + 1)
-                else -> fallbackColor
+                defined != null -> resolveSvgVars(defined, vars, fallbackFor, depth + 1)
+                fallback != null -> resolveSvgVars(fallback, vars, fallbackFor, depth + 1)
+                else -> fallbackFor(name)
             }
             output.append(value)
             index = close + 1

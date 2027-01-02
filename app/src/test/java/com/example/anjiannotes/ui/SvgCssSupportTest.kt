@@ -65,11 +65,11 @@ class SvgCssSupportTest {
 
         val light = prepare(svg, dark = false)
         assertFalse(light.contains("var("))
-        assertTrue(light, light.contains("fill:#334155"))
+        assertTrue(light, light.contains("fill:#64748b"))
         assertTrue(light, light.contains("stroke:#ff0000"))
 
         val dark = prepare(svg, dark = true)
-        assertTrue(dark, dark.contains("fill:#E2E8F0"))
+        assertTrue(dark, dark.contains("fill:#94a3b8"))
     }
 
     @Test
@@ -228,8 +228,8 @@ class SvgCssSupportTest {
 
         assertTrue(out, out.contains(".a{fill:rgba(255,0,0,0.5)}"))
         assertTrue(out, out.contains(".b{stroke:hsl(210,40%,98%)}"))
-        assertTrue(out, out.contains(".c{fill:#334155}"))
-        assertTrue(out, out.contains(".d{fill:#334155}"))
+        assertTrue(out, out.contains(".c{fill:#64748b}"))
+        assertTrue(out, out.contains(".d{fill:#64748b}"))
         assertTrue(out, out.contains(".e{fill:none}"))
         assertTrue(out, out.contains(".f{stroke:url(#grad)}"))
         assertTrue(out, out.contains(".g{color:#abc}"))
@@ -245,13 +245,13 @@ class SvgCssSupportTest {
         val out = prepare(svg, dark = false)
 
         assertTrue(out, out.contains("fill=\"rgba(10,20,30,0.5)\""))
-        assertTrue(out, out.contains("stroke=\"#334155\""))
+        assertTrue(out, out.contains("stroke=\"#64748b\""))
         assertTrue(out, out.contains("color=\"#fff\""))
         assertTrue(out, out.contains("stop-color=\"url(#g)\""))
         assertTrue(out, out.contains("fill-opacity=\"0.5\""))
 
         val dark = prepare(svg, dark = true)
-        assertTrue(dark, dark.contains("stroke=\"#E2E8F0\""))
+        assertTrue(dark, dark.contains("stroke=\"#94a3b8\""))
     }
 
     @Test
@@ -260,6 +260,117 @@ class SvgCssSupportTest {
 
         val out = prepare(svg, dark = false)
 
-        assertTrue(out, out.contains("style=\"fill:#334155;stroke:rgba(1,2,3,0.5)\""))
+        assertTrue(out, out.contains("style=\"fill:#64748b;stroke:rgba(1,2,3,0.5)\""))
+    }
+
+    // —— 用户反馈的「现在是蓝的了」：SVG 只引用宿主网页主题变量 / 颜色类，自身不带任何定义 ——
+
+    private val hostThemeDiagramSvg = """
+<svg viewBox="0 0 680 430" xmlns="http://www.w3.org/2000/svg" font-family="sans-serif">
+  <style>
+    text { fill: var(--foreground); }
+    .muted { fill: var(--muted-foreground); }
+    .panel { fill: var(--card); stroke: var(--border); rx: 12; }
+    .node-bg { fill: var(--node-bg); stroke: var(--node-border); }
+    .node-text { fill: var(--node-text); font-size: 12px; }
+  </style>
+
+  <rect class="panel" x="16" y="16" width="312" height="250" rx="12"/>
+  <text x="172" y="42" text-anchor="middle" font-size="14" font-weight="bold">① 分支时间线（选择产生）</text>
+  <text x="172" y="60" text-anchor="middle" class="muted" font-size="11">由不同选择分裂 → 彼此高度相似</text>
+
+  <line x1="172" y1="90" x2="172" y2="200" stroke="var(--viz-series-1)" stroke-width="3"/>
+  <line x1="172" y1="110" x2="80" y2="150" stroke="var(--viz-series-2)" stroke-width="2"/>
+  <line x1="172" y1="130" x2="264" y2="150" stroke="var(--viz-series-3)" stroke-width="2"/>
+  <line x1="172" y1="160" x2="110" y2="210" stroke="var(--viz-series-4)" stroke-width="2"/>
+  <line x1="172" y1="180" x2="240" y2="210" stroke="var(--viz-series-5)" stroke-width="2"/>
+
+  <rect class="node-bg c-blue" x="132" y="84" width="80" height="22" rx="6"/>
+  <text class="node-text" x="172" y="99" text-anchor="middle">616 主线</text>
+  <rect class="node-bg c-teal" x="46" y="138" width="68" height="22" rx="6"/>
+  <text class="node-text" x="80" y="153" text-anchor="middle">希尔薇</text>
+  <rect class="node-bg c-purple" x="230" y="138" width="68" height="22" rx="6"/>
+  <text class="node-text" x="264" y="153" text-anchor="middle">老年洛基</text>
+  <rect class="node-bg c-amber" x="76" y="198" width="68" height="22" rx="6"/>
+  <text class="node-text" x="110" y="213" text-anchor="middle">时间劫案</text>
+  <rect class="node-bg c-green" x="206" y="198" width="68" height="22" rx="6"/>
+  <text class="node-text" x="240" y="213" text-anchor="middle">其他分支</text>
+
+  <circle cx="424" cy="130" r="34" class="node-bg c-pink"/>
+  <circle cx="600" cy="190" r="26" class="node-bg c-gray"/>
+</svg>
+""".trimIndent()
+
+    @Test
+    fun hostThemeOnlyDiagram_lightTheme_getsSemanticColorsAndColorClasses() {
+        val out = prepare(hostThemeDiagramSvg, dark = false)
+
+        assertFalse(out, out.contains("var("))
+        assertFalse(out, out.contains("--"))
+        // 变量按语义解析：正文深色字、面板白底灰边、节点白字
+        assertTrue(out, out.contains("text{fill:#0f172a}"))
+        assertTrue(out, out.contains(".muted{fill:#64748b}"))
+        assertTrue(out, out.contains(".panel{fill:#ffffff;stroke:#e2e8f0;rx:12}"))
+        assertTrue(out, out.contains(".node-bg{fill:#ffffff;stroke:#e2e8f0}"))
+        assertTrue(out, out.contains(".node-text{fill:#ffffff;font-size:12px}"))
+        // 连线系列色
+        assertTrue(out, out.contains("stroke=\"#2563eb\""))
+        assertTrue(out, out.contains("stroke=\"#0d9488\""))
+        assertTrue(out, out.contains("stroke=\"#7c3aed\""))
+        assertTrue(out, out.contains("stroke=\"#d97706\""))
+        assertTrue(out, out.contains("stroke=\"#16a34a\""))
+        // 未定义的颜色类补齐为默认调色板，并追加在样式表末尾（可覆盖 .node-bg 的 fill）
+        val lastNodeText = out.indexOf(".node-text{fill:#ffffff;font-size:12px}")
+        for (expected in listOf(
+            ".c-blue{fill:#3b82f6}", ".c-teal{fill:#14b8a6}", ".c-purple{fill:#a855f7}",
+            ".c-amber{fill:#f59e0b}", ".c-green{fill:#22c55e}", ".c-pink{fill:#ec4899}",
+            ".c-gray{fill:#6b7280}"
+        )) {
+            val index = out.indexOf(expected)
+            assertTrue("缺少 $expected", index > lastNodeText)
+        }
+        // 没有引用到的颜色类不会凭空生成
+        assertFalse(out, out.contains(".c-red{"))
+    }
+
+    @Test
+    fun hostThemeOnlyDiagram_darkTheme_getsDarkSemanticColors() {
+        val out = prepare(hostThemeDiagramSvg, dark = true)
+
+        assertTrue(out, out.contains("text{fill:#e2e8f0}"))
+        assertTrue(out, out.contains(".muted{fill:#94a3b8}"))
+        assertTrue(out, out.contains(".panel{fill:#1e293b;stroke:#334155;rx:12}"))
+        assertTrue(out, out.contains(".node-bg{fill:#1e293b;stroke:#334155}"))
+        assertTrue(out, out.contains(".node-text{fill:#ffffff;font-size:12px}"))
+        // 节点颜色类与连线系列色不随主题变化
+        assertTrue(out, out.contains(".c-teal{fill:#14b8a6}"))
+        assertTrue(out, out.contains("stroke=\"#2563eb\""))
+    }
+
+    @Test
+    fun hostThemeVariablesInAttributes_getSemanticDefaults() {
+        val svg = "<svg><rect fill=\"var(--card)\" stroke=\"var(--border)\"/>" +
+            "<text fill=\"var(--foreground)\">x</text><line stroke=\"var(--viz-series-3)\"/></svg>"
+
+        val light = prepare(svg, dark = false)
+        assertTrue(light, light.contains("fill=\"#ffffff\""))
+        assertTrue(light, light.contains("stroke=\"#e2e8f0\""))
+        assertTrue(light, light.contains("fill=\"#0f172a\""))
+        assertTrue(light, light.contains("stroke=\"#7c3aed\""))
+
+        val dark = prepare(svg, dark = true)
+        assertTrue(dark, dark.contains("fill=\"#1e293b\""))
+        assertTrue(dark, dark.contains("stroke=\"#334155\""))
+        assertTrue(dark, dark.contains("fill=\"#e2e8f0\""))
+        assertTrue(dark, dark.contains("stroke=\"#7c3aed\""))
+    }
+
+    @Test
+    fun colorClassesWithoutAnyStyleBlock_getGeneratedStyleElement() {
+        val svg = "<svg><rect class=\"c-blue\" width=\"4\" height=\"4\"/><circle class=\"node-red\"/></svg>"
+
+        val out = prepare(svg, dark = false)
+
+        assertTrue(out, out.contains("<style>.c-blue{fill:#3b82f6}.node-red{fill:#ef4444}</style>"))
     }
 }

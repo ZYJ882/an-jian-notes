@@ -2,6 +2,186 @@
 
 所有可感知的界面与功能变化都会记录在这里。格式参考「 Keep a Changelog 」，版本号遵循 语义化版本（主版本.次版本.修订号）。
 
+## v2.28.0 — 2027-01-02
+
+**图片渲染再次增强（截图 / 图示阅读体验）**：在 v2.27.0 的「内嵌位图 + `<img>` + 全屏查看」基础上，补上**图注、HTML 尺寸属性、行内 `<img>` 标签、GIF / 动画 WebP 播放**，并按调研结论重做全屏查看的手势几何（Fit 基准边界钳制、双击锚点缩放、动画过渡）。基线为 v2.27.0（versionCode 150），版本号升至 v2.28.0（versionCode 151），SemVer 记为 Minor（新增能力，无破坏性变更；未新增依赖）。**未构建 APK/AAB**；新增 / 修改的纯函数已在 JVM 上用 Kotlin 2.0.21 + JUnit 4 实际执行（见第 6 节），Compose 与 Android 图形 API 部分只做静态核对。
+
+### 1. 调研与参考（网络检索）
+
+| 参考 | 用到的结论 |
+|---|---|
+| 「Jetpack Compose 图片双指缩放：焦点补偿、边界与手势冲突」（CSDN，2026-11）及同系列文章 | 图片缩放的完整模型 = 缩放 + 平移 + **每帧边界约束**；`graphicsLayer` 用 lambda 形式只在绘制阶段读状态、不触发重组；焦点不变公式 `t' = (t − p) × (newScale / oldScale) + p`（p 为相对容器中心的坐标）；Fit 基准下 `maxOffset = max(0, (fitSize × scale − containerSize) / 2)`；`clipToBounds` 必须挂在外层否则放大后盖住其它内容；`transformable` 回调没有 centroid，只能用 `t' = (t + pan) × r` 的中心近似；双击应以双击点为锚点并共用一条进度动画。 |
+| Android `AnimatedImageDrawable` / `ImageDecoder` 用法示例（CSDN 等） | API 28+ 用 `ImageDecoder.decodeDrawable(ImageDecoder.createSource(ByteBuffer))` 得到 `AnimatedImageDrawable`，`setRepeatCount(REPEAT_INFINITE)` + `start()` 循环播放；放在 `ImageView` 中承载。 |
+| Markdown 图片语法与最佳实践（Pandoc Images 文档、图片写作指南） | 图片可带 title：`![alt](url "title")`，title 作为图注（caption）、alt 作为替代文本；HTML `<img>` 可用 `width` / `height` 控制显示尺寸。 |
+
+> 以上资料仅用于设计参考，未引入任何新依赖；全部仍为离线实现。
+
+### 2. 图注与尺寸属性
+
+- **图注（caption）**：
+  - Markdown 图片行支持 title：`![架构图](data:image/png;… "整体架构")`（双引号或单引号），title 作为图注；
+  - HTML `<img … title="说明">` 的 `title` 同样作为图注；
+  - 未提供 title 时回退 alt（`caption.ifBlank { alt }`），两者都为空则不显示；图注居中、`labelSmall`、最多两行省略、过长截断到 120 字。
+  - 仅整行渲染的图片（SVG / 位图）显示图注；远程图片链接卡片与行内图片不变。
+- **HTML 尺寸属性**：`<img width="240" height="120">` / `width="240px"` 解析为 dp 提示（百分比、`auto`、非数字忽略；钳制 16–4096）：
+  - `width` 作为展示宽度上限（不超过容器宽度）；未提供时沿用「宽图铺满 / 小图原尺寸」规则；
+  - `height` 作为展示高度上限（同时仍受屏幕高度 70% 约束），等比缩放不拉伸。
+  - SVG data URI 的 `<img width=…>` 同样生效（宽度上限）；`ParsedImage.Svg / Raster / Remote` 新增 `title`、`widthDp`、`heightDp` 字段，`MarkdownBlock.InlineSvg / RasterImage` 新增 `caption`、`widthHintDp`、`heightHintDp`（均有默认值，旧调用不受影响）。
+- **行内 `<img>` 标签**：段落里的 `<img src="…" alt="说明">` 不再原样露出标签，只显示 alt（空则「图片」）；`src` 为 http(s) 时生成可点击链接，data URI 行内不展开 base64（整行才渲染成图片）。
+
+### 3. GIF / 动画 WebP 播放
+
+- `MarkdownRasterImage` 收到 `mimeType`：GIF / WebP 且系统为 Android 9（API 28）及以上时，用 `ImageDecoder` 解码为 `AnimatedImageDrawable`（无限循环），放在 `ImageView`（`AndroidView`）中按计算好的显示尺寸播放；`onRelease` 时调用 `stop()` 停止动画省电。
+- 任何失败（非动画 WebP、解码异常、单帧 GIF）都回退到已解码的首帧位图；API 26–27 仍显示首帧（旧行为）。首帧位图仍用于列表缓存与全屏查看（查看 GIF 时为静态首帧）。
+- `ImageDataSupport.isAnimatedCandidate(mimeType)` 判定 GIF / WebP；输入仍受 6MB / 2048px 等既有校验约束。
+
+### 4. 全屏查看重做（按调研结论）
+
+新增纯函数文件 `ui/ImageZoomMath.kt`（可单测）：
+
+| 函数 | 作用 |
+|---|---|
+| `zoomPanLimit(containerW, containerH, imageW, imageH, scale)` | Fit 基准下的最大平移量：`max(0, (图宽/高 × fit × scale − 容器) / 2)`，某方向未溢出则锁定为 0 |
+| `clampZoomOffset(x, y, limit)` | 把平移量钳制在对称范围内 |
+| `focalZoomOffset(x, y, pivotX, pivotY, oldScale, newScale)` | 焦点缩放 `t' = (t − p) × r + p`：锚点下方内容保持不动（双击锚点） |
+| `panZoomOffset(x, y, panX, panY, oldScale, newScale)` | `transformable` 增量近似：`t' = (t + pan) × r`（先平移再以中心缩放） |
+
+`ImageZoomDialog` 同步更新：
+- 外层 `clipToBounds()`：放大后不再画到容器外；`onSizeChanged` 记录容器尺寸；
+- 双指缩放 1×–6× + 拖动：每帧用 `panZoomOffset` 算新偏移并立刻按 `zoomPanLimit` 钳制（旧实现只按 `屏幕 × (scale−1)/2` 近似，对 Fit 留白图片不准确）；
+- 双击：以双击点（相对容器中心）为锚点，1× ↔ 2.5×，220ms `FastOutSlowInEasing` 单进度动画同时驱动缩放与平移；手势开始会取消进行中的动画；
+- 容器尺寸变化（旋转 / 分屏）时重新钳制偏移；轻点 / ✕ / 返回关闭不变。
+
+### 5. 代码与文档
+
+- `ImageDataSupport.kt`：`MarkdownImageLinePattern` 支持可选 title；`ParsedImage` 三个成功分支增加 `title / widthDp / heightDp`；新增 `parseDimension`、`isAnimatedCandidate`。
+- `Markdown.kt`：`MarkdownBlock.InlineSvg / RasterImage` 增加 `caption / widthHintDp / heightHintDp`；块解析透传 title 与尺寸；行内解析增加 `<img>` 标签处理；`MarkdownSvgImage / MarkdownRasterImage` 支持图注、尺寸提示、动图分支；抽出 `ImageCaption / ImageLoadingPlaceholder / ImageFailureText / imageCaptionText`、`MarkdownAnimatedImage / createAnimatedDrawable`；重写 `ImageZoomDialog`；导入相应 Compose / Android API 并按字典序整理 import。
+- README：功能表「内嵌图片」更新、源码结构新增 `ImageZoomMath.kt`、测试计数更新。
+
+### 6. 测试与验证
+
+- 新增 `ImageZoomMathTest`（6 项）：Fit 下 1× 不可拖、2×/4× 仅溢出方向可拖且数值正确、竖图与非法尺寸、边界钳制、焦点缩放锚点内容不动（含一般公式校验）、`panZoomOffset` 先平移后缩放与旧缩放非法兜底。
+- `ImageDataSupportTest` 增 4 项（共 14 项）：Markdown title 解析（远程 / 位图 / 无 title）、HTML `title` 与 `width/height`（含 `px` 后缀、百分比 / 非法值忽略）、`parseDimension` 钳制与非法值、`isAnimatedCandidate` 仅 GIF / WebP。
+- `MarkdownTest` 增 2 项（共 47 项）：解析器捕获 title 与 HTML 尺寸提示（位图 / SVG）；行内 `<img>` 标签只显示 alt（http 链接、data 空 alt「图片」、不完整标签保持原文）。
+- **实际执行**：`ImageDataSupport.kt`、`ImageZoomMath.kt`、`SvgSupport.kt`、`SvgCssSupport.kt`、`MarkdownTextSupport.kt` 及其测试用 Kotlin 2.0.21（JDK 17）编译，JUnit 4.13.2 运行：`ImageDataSupportTest`（14）+ `ImageZoomMathTest`（6）+ `SvgCssSupportTest`（17）+ `MarkdownTextSupportTest`（8）共 **45 项全部通过**。
+- **未执行**：Android / Compose 完整编译、`./gradlew test`、真机 `ImageDecoder / AnimatedImageDrawable` 播放与全屏缩放手感（按约定不构建）；`Markdown.kt`、`ImportSupport.kt`、`MarkdownTest.kt` 只做语法扫描、括号配平与单位纪律检查（0 违规）。
+- 全项目测试规模：28 个测试类 / 242 项。
+
+## v2.27.0 — 2027-01-02
+
+**图片渲染增强**：在已有「SVG data URI / `<svg>` 原文块 / http(s) 图片链接卡片」的基础上，新增**内嵌位图（PNG / JPEG / WebP / GIF / BMP data URI）**与 **HTML `<img>` 标签**的离线渲染，图片展示尺寸、失败兜底、缓存与全屏查看（缩放 / 拖动）一并补齐。基线为 v2.26.2（versionCode 149），版本号升至 v2.27.0（versionCode 150），SemVer 记为 Minor（新增能力，无破坏性变更；未新增依赖）。**未构建 APK/AAB**；新增的纯函数模块已在 JVM 上用 Kotlin 2.0.21 + JUnit 4 实际执行（见第 5 节），Compose 相关部分只做静态核对。
+
+### 1. 背景与目标
+
+v2.26.x 的图片渲染只覆盖：`![alt](data:image/svg+xml,…)`、`<svg>…</svg>` 原文块、`![alt](https://…)`（只显示为链接卡片，不联网加载）。AI 生成的笔记里还常见两类图片，此前都不支持、会被当普通文字（露出整段 base64）：
+
+- `![alt](data:image/png;base64,…)` / `data:image/jpeg` / `webp` / `gif` / `bmp`（位图型 data URI）；
+- `<img src="data:image/png;base64,…" alt="…">`（HTML 标签写法，`src` 也可能是 SVG data URI 或 http(s) 链接）。
+
+另外图片只能按容器宽度静态显示，密集图示无法放大查看。
+
+### 2. 识别与解析（新增 `ui/ImageDataSupport.kt`，纯 Kotlin）
+
+- **整行图片语法统一解析** `parseImageBlockLine(line)`：
+  - Markdown `![alt](url)`（独占一行，允许前导 ≤3 空格）；
+  - HTML `<img …>` / `<img … />`（独占一行，属性大小写不敏感，支持双引号 / 单引号 / 无引号值，`alt` 可含中文与空格）；
+  - 按 `src` / `url` 分类：`data:image/svg+xml…` → Svg（交给 `SvgSupport` 原有校验）；`data:image/<位图>` → Raster；`http(s)://` → Remote（继续显示为图片链接卡片）；其它 → None（按普通文本）。
+- **位图 data URI 校验** `parseRasterDataUri`：
+  - 只接受白名单 MIME：`image/png`、`image/jpeg`、`image/jpg`、`image/webp`、`image/gif`、`image/bmp`；
+  - 大小上限：编码后的 data URI ≤ **8 MB**、base64 解码前按 2× 上限准入、二进制 ≤ **6 MB**（先于解码拒绝，避免内存峰值）；
+  - 支持 `;base64,` 与百分号编码（位图用字节级百分号解码，不经过 String，避免破坏二进制）；非十六进制 `%XX` / 截断视为非法；
+  - **以文件头魔数为准**识别真实格式（PNG / JPEG / GIF87a·89a / RIFF…WEBP / BM），声明 MIME 写错时按实际格式渲染；不是受支持位图直接判非法（不把任意二进制交给 BitmapFactory）；
+  - 非法载荷（坏 base64、非图片数据、超限、不支持的 MIME）→ `ParsedImage.Invalid`，解析层回退为普通段落显示原文，便于用户修正。
+- **辅助**：`looksLikeImageBlockLine`（段落收集时判断是否图片行，只做正则）；`containsEmbeddedRasterImage` / `containsHtmlImageTag`（纯文本笔记自动识别 Markdown）；`linearizeDataImageLinesForPreview`（列表摘要 / 纯文本导出把整行图片 data URI 替换为 alt，空 alt 显示「图片」）。
+- `ImportSupport.looksLikeMarkdown`：样本含内嵌位图或独占一行的 `<img>` 标签时直接按 Markdown 预览，不再把纯图片笔记留在纯文本模式里显示 base64。
+
+### 3. 渲染（`Markdown.kt`）
+
+- 模型新增 `MarkdownBlock.RasterImage(mimeType, bytes, alt, startOffset)`；块解析把原来的「仅 SVG 图片行」判断替换为统一的 `ImageDataSupport.parseImageBlockLine`（Svg / Raster / Remote / Invalid / None 五分支），`<svg>…</svg>` 原文块与 http 图片链接卡片行为不变。
+- **解码**：`decodeRasterBitmap()` 在 `Dispatchers.Default` 上先 `inJustDecodeBounds` 读尺寸，再按 2 的幂设置 `inSampleSize` 使单边 ≤ 2048px 后解码为 `ARGB_8888`；损坏 / 不支持编码返回失败，UI 显示「无法显示的图片：alt」。
+- **缓存**：`RasterBitmapCache` LRU（按内容哈希 + 字节数索引，最多 8 项 / 总像素约 1200 万 ≈ 48MB），与 SVG 的 `SvgRenderCache` 同策略；命中时同步出图不闪进度圈。
+- **展示尺寸** `MarkdownRasterImage`：
+  - 宽图（原始宽度 ≥ 200px）铺满可用宽度；小图按原始 dp 尺寸显示不放大；
+  - 超高图按屏幕高度 70% 上限等比收窄，一屏可见全貌；
+  - 圆角 6dp、水平居中；首次解码期间显示 120dp 高度的进度占位。
+- **行内**：`MarkdownImagePattern` 扩展为同时匹配 `data:image/…`；行内 data 图片（非独占一行）只显示 alt 文字（空 alt 显示「图片」），不生成点不开的链接、不暴露 base64；http(s) 行内图片仍为可点击链接。
+- **全屏查看** `ImageZoomDialog`（SVG 渲染结果与位图共用，二者都是 `Bitmap`）：点击图片进入黑色全屏 Dialog，`Image` 以 `Fit` 居中；`transformable` 支持双指缩放 1×–6× 与放大后拖动平移（按屏幕尺寸钳制范围），双击在 1× / 2.5× 间切换，轻点、右上角「✕」或系统返回关闭。
+- 搜索：`RasterImage` 的搜索展示文本只取 alt（位图数据不进搜索索引）；`containsSourceOffset` 映射到 alt 的源位置。
+
+### 4. 兼容与边界
+
+- 未新增依赖、未改数据库 / 备份 / WebDAV / 偏好；`Markdown.kt` 的 `InlineSvg`、`Image`（链接卡片）、SVG 的 CSS 预处理全部保留。
+- 本地文件路径（`file://` / 相对路径）与远程图片联网加载仍不支持（离线优先，避免新增存储 / 网络权限面）；GIF / 动画 WebP 只渲染首帧（`BitmapFactory` 静态解码）。
+- 单张位图上限定为 6MB / 2048px 单边，避免长笔记多张大图导致内存与卡顿。
+
+### 5. 测试与验证
+
+- 新增 `ImageDataSupportTest`（10 项）：PNG base64 解码与 MIME 识别、百分号编码二进制解码、声明 MIME 与魔数不一致时按魔数纠正、非法载荷（坏 base64 / 非受支持 MIME / 非图片数据 / 相对路径 / 普通文本）、超长 data URI 解码前拒绝、五种格式魔数识别、HTML `<img>`（data 位图 / 单引号+无引号+大写 / 远程 / SVG data / 非整行 / 相对路径）、HTML 属性解析（双引号 / 单引号 / 无引号 / 大小写 / 带空格值）、摘要线性化、内嵌位图自动识别。
+- `MarkdownTest` 新增 6 项：位图 data URI 图片行成为 `RasterImage` 块、`<img>` 标签（data 位图 / 远程链接）、非法图片行回退段落、行内 data 图片只显示 alt、列表摘要替换为 alt、位图块搜索只取 alt。
+- **实际执行**：`ImageDataSupport.kt` + `ImageDataSupportTest.kt`（连同 `SvgSupport.kt`、`SvgCssSupport.kt`、`MarkdownTextSupport.kt` 及各自测试）用 Kotlin 2.0.21（JDK 17）编译，JUnit 4.13.2 运行：`ImageDataSupportTest` / `SvgCssSupportTest` / `MarkdownTextSupportTest` 共 35 项全部通过。
+- **未执行**：Android / Compose 完整编译、`./gradlew test` 与真机 `BitmapFactory` 解码 / 全屏缩放交互（按约定不构建）；`Markdown.kt` / `ImportSupport.kt` / `MarkdownTest.kt` 改动只做语法扫描、括号配平与单位纪律检查（0 违规）。
+- 全项目测试规模：27 个测试类 / 230 项。
+
+## v2.26.2 — 2027-01-02
+
+**修复 v2.26.1 之后「SVG 现在是蓝的了」**：变量全部落到同一个蓝灰兜底色。基线为 v2.26.1（versionCode 148），版本号升至 v2.26.2（versionCode 149），SemVer 记为 Patch。**未构建 APK/AAB**；纯 Kotlin 预处理已在 JVM 上用 Kotlin 2.0.21 + JUnit 4 实际执行（17/17），并用 Chromium 渲染用户提供的原图核对观感。
+
+### 1. 现象与根因
+
+用户提供的原图（`viewBox="0 0 680 430"` 的多元宇宙分支图）里：
+
+- `<style>` 只写了 `text { fill: var(--foreground) }`、`.muted { fill: var(--muted-foreground) }`、`.panel { fill: var(--card); stroke: var(--border); rx: 12 }`、`.node-bg { fill: var(--node-bg); stroke: var(--node-border) }`、`.node-text { fill: var(--node-text); font-size: 12px }`，以及若干 `stroke="var(--viz-series-1…5)"`；
+- 元素上还用了 `class="node-bg c-blue"`、`c-teal`、`c-purple`、`c-amber`、`c-green`、`c-pink`、`c-red`、`c-gray`；
+- **但这份 SVG 自身没有定义任何一个变量，也没有定义 `.c-blue` 等颜色类**——它们原本来自生成该图的网页（宿主页面）的全局主题样式表（`--foreground`、`--card`、`--border`、`--viz-series-N` 等是常见的 shadcn / Tailwind 主题 token）。
+
+v2.26.1 解决了「CSS 变量让 AndroidSVG 整表失效 → 全黑」，但对**未定义变量一律用了同一个兜底色 `#334155`**（蓝灰 slate-700）：`--card`、`--node-bg`、`--node-text`、`--foreground`、`--node-border` 全部变成同一种蓝灰 → 三块面板、节点、文字全是蓝灰色（文字与底色同色，看不见），看上去就是「整张图变成蓝的色块」。
+
+### 2. 修复内容（`SvgCssSupport.kt`）
+
+不再用单一兜底色，而是**按变量名语义**给出内置的深浅两套主题色；对缺失的颜色类按颜色名补规则：
+
+| 变量 / 类名 | 浅色主题 | 深色主题 |
+|---|---|---|
+| `--background` / `--bg` / `--page` | `#f8fafc` | `#0f172a` |
+| `--foreground` / `--text` / `--fg` | `#0f172a` | `#e2e8f0` |
+| `--card` / `--panel` / `--surface` / `--popover` | `#ffffff` | `#1e293b` |
+| `--muted` / `--muted-foreground` | `#f1f5f9` / `#64748b` | `#334155` / `#94a3b8` |
+| `--border` / `--outline` / `--divider` | `#e2e8f0` | `#334155` |
+| `--primary` / `--accent` / `--ring` | `#6366f1` | `#818cf8` |
+| `--destructive` / `--error`；`--success`；`--warning` | `#ef4444`；`#16a34a`；`#d97706` | `#f87171`；`#4ade80`；`#fbbf24` |
+| `--viz-series-1…5`（也认 `--series-N` / `--chart-N` / `--cat-N`） | 蓝 `#2563eb`、青 `#0d9488`、紫 `#7c3aed`、琥珀 `#d97706`、绿 `#16a34a`（循环 8 色） | 同左（系列色不随主题变） |
+| `--node-text` / `--chip-text`（含 node + text） | `#ffffff`（彩色节点上的白字） | `#ffffff` |
+| `--node-bg` / 其它含 `bg`/`fill`/`surface`/`card`/`panel` 的未知变量 | 卡片底色 `#ffffff` | `#1e293b` |
+| `--node-border` / 含 `border`/`stroke`/`outline` 的未知变量 | 边框色 `#e2e8f0` | `#334155` |
+| 仍无法推断的未知变量、`oklch()` 等无法解析的颜色 | `#64748b` | `#94a3b8` |
+
+- **缺省颜色类**：扫描 `class="…"` 里被引用、但整个样式表都没有定义的颜色类名（`c-blue`、`c-teal`、`c-purple`、`c-amber`、`c-green`、`c-pink`、`c-red`、`c-gray`、`node-red`、`bg-green-500`、`fill-teal` 等，识别 `c-/color-/fill-/bg-/node-/badge-/tag-/chip-/dot-/line-/stroke-/text-` 前缀与 `-<色名>` 后缀），按内置 27 色调色板（Tailwind 500 量级）补 `.类名{fill:颜色}`；规则**追加在最后一个 `<style>` 末尾**，同等优先级下后出现者生效，因此 `class="node-bg c-blue"` 会以蓝色覆盖 `.node-bg` 的基础填充；若整份 SVG 没有 `<style>`，则在 `</svg>` 前插入一个 `<style>`。
+- 同一变量出现在呈现属性里（如 `<line stroke="var(--viz-series-1)">`）也走同一套语义解析；`var(--x, fallback)` 仍优先用字面 fallback。
+- 语义默认值只用于「SVG 内确实没有定义」的变量：SVG 自带 `:root{--card:#…}` 时仍严格使用 SVG 自己的值；深浅色仍跟随应用主题（`prefers-color-scheme` 分支 + 主题默认值）。
+
+以用户原图为例，预处理后浅色输出为：
+
+```
+text{fill:#0f172a} .muted{fill:#64748b}
+.panel{fill:#ffffff;stroke:#e2e8f0;rx:12} .node-bg{fill:#ffffff;stroke:#e2e8f0}
+.node-text{fill:#ffffff;font-size:12px}
+.c-blue{fill:#3b82f6} .c-teal{fill:#14b8a6} .c-purple{fill:#a855f7} .c-amber{fill:#f59e0b}
+.c-green{fill:#22c55e} .c-pink{fill:#ec4899} .c-red{fill:#ef4444} .c-gray{fill:#6b7280}
+```
+
+连线 `stroke="var(--viz-series-1…5)"` 依次变成 `#2563eb / #0d9488 / #7c3aed / #d97706 / #16a34a`。
+
+### 3. 测试与验证
+
+- `SvgCssSupportTest` 扩充到 17 项：原 13 项（其中「未定义变量 / 无法解析颜色」的期望由 `#334155` 更新为 `#64748b`，深色 `#94a3b8`）+ 新增 4 项：
+  - `hostThemeOnlyDiagram_lightTheme_getsSemanticColorsAndColorClasses`：直接使用用户粘贴的原图，断言 `text` / `.muted` / `.panel` / `.node-bg` / `.node-text` 的浅色语义色、5 条 `viz-series` 连线的系列色、7 个 `c-*` 类的生成规则出现在样式表末尾且颜色正确、未引用的 `c-red`（测试样例里未引用）不会凭空生成；
+  - `hostThemeOnlyDiagram_darkTheme_getsDarkSemanticColors`：深色语义色与不随主题变化的节点 / 连线色；
+  - `hostThemeVariablesInAttributes_getSemanticDefaults`：`fill="var(--card)"` / `stroke="var(--border)"` / `fill="var(--foreground)"` / `stroke="var(--viz-series-3)"` 在深浅主题下的解析；
+  - `colorClassesWithoutAnyStyleBlock_getGeneratedStyleElement`：没有 `<style>` 时自动补 `<style>`。
+- **实际执行**：`SvgCssSupport.kt` + `SvgCssSupportTest.kt` 用 Kotlin 2.0.21（JDK 17）编译，JUnit 4.13.2 运行：17/17 通过。
+- **渲染核对**：把用户原图经预处理后的浅色 / 深色版本放进 Chromium（Playwright）截图：浅色面板 `rgb(255,255,255)`、正文文字 `rgb(15,23,42)`、节点依次为蓝 `rgb(75,140,246)` / 青 `rgb(20,184,166)` / 粉 `rgb(236,72,153)` / 灰 `rgb(107,114,128)`；深色面板 `rgb(30,41,59)`、文字 `rgb(226,232,240)`，节点色不变；两张截图人工复核均无异常黑 / 蓝色块，文字清晰可读。
+- **未执行**：Android / Compose 完整编译与 `./gradlew test`（按约定不构建）；本轮只改了纯 Kotlin 的 `SvgCssSupport.kt` 与测试，`Markdown.kt` 未改动，仍按 v2.26.1 的静态检查结果（语法 / 配平 / 单位纪律 0 违规）。
+
 ## v2.26.1 — 2027-01-02
 
 **修复：预览里内联 SVG 整张图变成纯黑（用户截图复现）**。基线为 v2.26.0（versionCode 147），版本号升至 v2.26.1（versionCode 148），SemVer 记为 Patch（只修缺陷，不改数据 / 备份 / 协议）。**未构建 APK/AAB**；新增的纯 Kotlin 预处理已在 JVM 上用 Kotlin 2.0.21 + JUnit 4 实际执行，并用 Chromium 对拍验证（见第 4 节）。

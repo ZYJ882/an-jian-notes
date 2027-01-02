@@ -97,6 +97,10 @@ fun looksLikeMarkdown(content: String): Boolean {
     // Markdown 预览渲染；旧实现只认常见 Markdown 语法，纯 SVG 笔记会留在纯文本模式里显示源码。
     if (SvgSupport.containsSvgContent(sample)) return true
 
+    // 内嵌位图（`![alt](data:image/png…)`）与独占一行的 HTML `<img src="…">` 标签也按 Markdown 预览渲染，
+    // 否则含 base64 图片的纯文本笔记只会显示一长串源码。
+    if (ImageDataSupport.containsEmbeddedRasterImage(sample) || ImageDataSupport.containsHtmlImageTag(sample)) return true
+
     var score = 0
 
     // 块级语法清晰明确：任意一项即可超过判定阈值。

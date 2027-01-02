@@ -2,28 +2,38 @@
 
 package com.example.anjiannotes.ui
 
+import android.os.Build
+import androidx.annotation.RequiresApi
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.relocation.BringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.CircularProgressIndicator
@@ -36,17 +46,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -55,10 +67,13 @@ import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.AnnotatedString
@@ -72,19 +87,27 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.anjiannotes.R
 import com.example.anjiannotes.ui.math.MathBlockView
 import com.example.anjiannotes.ui.math.MathLatexParser
 import com.example.anjiannotes.ui.math.MathLinearizer
 import com.example.anjiannotes.ui.math.MathNotation
 import com.example.anjiannotes.ui.math.MathTextStyle
+import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 /**
@@ -113,7 +136,32 @@ internal sealed interface MarkdownBlock {
      * [svg] 是解码后的 SVG 原文（渲染用）；[alt] 是搜索展示文本（图片语法取 alt 段，
      * 原文粘贴块为空），其源偏移映射回原始行内位置。
      */
-    data class InlineSvg(val svg: String, val alt: SourceText, val startOffset: Int) : MarkdownBlock
+    data class InlineSvg(
+        val svg: String,
+        val alt: SourceText,
+        val startOffset: Int,
+        /** 图注：Markdown title `![alt](url "title")` 或 HTML `title` 属性；空则渲染时回退 alt。 */
+        val caption: String = "",
+        /** HTML `width` / `height` 属性提示（dp）；null 表示按容器自适应。 */
+        val widthHintDp: Int? = null,
+        val heightHintDp: Int? = null
+    ) : MarkdownBlock
+
+    /**
+     * 内嵌位图块：`![alt](data:image/png|jpeg|webp|gif|bmp;…)` 或 `<img src="data:image/…">` 独占一行。
+     * [bytes] 已通过 MIME 白名单、大小上限与文件头魔数校验；位图解码（BitmapFactory）与缓存在 UI 层。
+     */
+    data class RasterImage(
+        val mimeType: String,
+        val bytes: ByteArray,
+        val alt: SourceText,
+        val startOffset: Int,
+        /** 图注：Markdown title 或 HTML `title`；空则渲染时回退 alt。 */
+        val caption: String = "",
+        /** HTML `width` / `height` 属性提示（dp）；null 表示按容器自适应。 */
+        val widthHintDp: Int? = null,
+        val heightHintDp: Int? = null
+    ) : MarkdownBlock
     data class Table(
         val header: List<SourceText>,
         val rows: List<List<SourceText>>,
@@ -163,6 +211,7 @@ private fun MarkdownBlock.containsSourceOffset(sourceOffset: Int): Boolean = whe
     is MarkdownBlock.Quote -> lines.any { it.text.containsSourceOffset(sourceOffset) }
     is MarkdownBlock.Image -> false
     is MarkdownBlock.InlineSvg -> alt.containsSourceOffset(sourceOffset)
+    is MarkdownBlock.RasterImage -> alt.containsSourceOffset(sourceOffset)
     is MarkdownBlock.ListBlock -> items.any { it.text.containsSourceOffset(sourceOffset) }
     is MarkdownBlock.Code -> content.containsSourceOffset(sourceOffset)
     is MarkdownBlock.Math -> content.containsSourceOffset(sourceOffset)
@@ -192,6 +241,28 @@ private data class SourceLine(
     }
 }
 
+/** 图片行里 alt 文本的源位置：Markdown `![alt]` 从第 2 个字符起找，`<img … alt="…">` 从 alt 属性值起找。 */
+private fun locateAltSourceText(line: SourceLine, alt: String, searchFrom: Int): SourceText {
+    if (alt.isEmpty()) return SourceText("", IntArray(0))
+    val from = searchFrom.coerceIn(0, line.text.length)
+    val start = line.text.indexOf(alt, from)
+    return if (start >= 0) {
+        line.sliceAsSourceText(start, start + alt.length)
+    } else {
+        // 理论上不会发生（alt 来自同一行的语法解析）：退化为行首偏移，至少保证长度一致
+        SourceText(alt, IntArray(alt.length) { line.startOffset })
+    }
+}
+
+/** 从图片行原文里推断 alt 文本的搜索起点（HTML `<img>` 定位到 alt 属性值，Markdown 图片跳过 "!["）。 */
+private fun altSearchStart(lineText: String): Int {
+    if (lineText.trimStart().startsWith("!")) return 2
+    val match = AltAttributePrefixPattern.find(lineText) ?: return 0
+    return match.range.last + 1
+}
+
+private val AltAttributePrefixPattern = Regex("""alt\s*=\s*["']?""", RegexOption.IGNORE_CASE)
+
 private data class InlineContent(
     val text: AnnotatedString,
     val sourceOffsets: IntArray,
@@ -216,7 +287,10 @@ private val MarkdownListPattern = Regex("^(\\s*)([-+*]|\\d+\\.)\\s+(.*)$")
 private val MarkdownDividerPattern = Regex("^\\s{0,3}(?:---+|\\*\\*\\*+|___+)\\s*$")
 private val MarkdownLinkPattern = Regex("\\[([^\\]]+)]\\((https?://[^\\s)]+)\\)", RegexOption.IGNORE_CASE)
 /** 行内图片：alt 允许为空（`![](url)`），与链接分开匹配。 */
-private val MarkdownImagePattern = Regex("!\\[([^\\]]*)]\\((https?://[^\\s)]+)\\)", RegexOption.IGNORE_CASE)
+private val MarkdownImagePattern = Regex(
+    "!\\[([^\\]]*)]\\(((?:https?://|data:image/)[^\\s)]*)\\)",
+    RegexOption.IGNORE_CASE
+)
 private val UrlPattern = Regex("https?://[^\\s)]+", RegexOption.IGNORE_CASE)
 private val MarkdownTableSeparatorPattern = Regex("^:?-{3,}:?$")
 private val MarkdownTablePreviewSeparatorCellPattern = Regex("^:?-+:?$")
@@ -444,7 +518,20 @@ private fun MarkdownBlockRenderer(
         // 与正文搜索无关（blockSearchSegments 返回空，不参与正文命中高亮）。
         is MarkdownBlock.Math -> MathBlockView(latex = block.content.text)
         is MarkdownBlock.Image -> MarkdownImageCard(image = block, onLinkClick = onLinkClick)
-        is MarkdownBlock.InlineSvg -> MarkdownSvgImage(svg = block.svg, alt = block.alt.text)
+        is MarkdownBlock.InlineSvg -> MarkdownSvgImage(
+            svg = block.svg,
+            alt = block.alt.text,
+            caption = block.caption,
+            widthHintDp = block.widthHintDp
+        )
+        is MarkdownBlock.RasterImage -> MarkdownRasterImage(
+            mimeType = block.mimeType,
+            bytes = block.bytes,
+            alt = block.alt.text,
+            caption = block.caption,
+            widthHintDp = block.widthHintDp,
+            heightHintDp = block.heightHintDp
+        )
         MarkdownBlock.Divider -> HorizontalDivider(
             modifier = Modifier.padding(vertical = 4.dp),
             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
@@ -767,7 +854,9 @@ private fun renderSvgToBitmap(svg: String, density: Float, darkTheme: Boolean): 
 private fun MarkdownSvgImage(
     svg: String,
     alt: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    caption: String = "",
+    widthHintDp: Int? = null
 ) {
     val density = LocalDensity.current.density
     // 跟随应用当前深浅色：<style> 里的 prefers-color-scheme 分支按它取舍，缺省变量兜底色也按它选
@@ -782,35 +871,411 @@ private fun MarkdownSvgImage(
             result = rendered
         }
     }
+    val captionText = remember(caption, alt) { imageCaptionText(caption, alt) }
     when (val current = result) {
-        null -> Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .height(96.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
-        }
-        is SvgRenderResult.Failure -> Text(
-            text = if (alt.isNotBlank()) "无法渲染的 SVG：$alt" else "无法渲染的 SVG",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp)
+        null -> ImageLoadingPlaceholder(modifier = modifier, height = 96.dp)
+        is SvgRenderResult.Failure -> ImageFailureText(
+            modifier = modifier,
+            message = if (alt.isNotBlank()) "无法渲染的 SVG：$alt" else "无法渲染的 SVG"
         )
-        is SvgRenderResult.Success -> BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-            val displayDensity = LocalDensity.current
-            val containerMaxPx = with(displayDensity) { maxWidth.toPx() }.roundToInt().coerceAtLeast(1)
-            val displayPx = current.renderedWidthPx.coerceIn(1, containerMaxPx)
-            Image(
-                bitmap = current.bitmap.asImageBitmap(),
-                contentDescription = alt.ifBlank { "SVG 图片" },
-                contentScale = ContentScale.FillWidth,
-                modifier = Modifier
-                    .width(with(displayDensity) { displayPx.toDp() })
-                    .clip(RoundedCornerShape(6.dp))
+        is SvgRenderResult.Success -> {
+            var zoomVisible by remember(current.bitmap) { mutableStateOf(false) }
+            Column(modifier = modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    val displayDensity = LocalDensity.current
+                    val containerMaxPx = with(displayDensity) { maxWidth.toPx() }.roundToInt().coerceAtLeast(1)
+                    // HTML width 属性（dp）作为展示宽度上限；未提供时铺满容器（旧行为）
+                    val hintPx = widthHintDp?.let { hint ->
+                        with(displayDensity) { hint.dp.toPx() }.roundToInt().coerceIn(1, containerMaxPx)
+                    } ?: containerMaxPx
+                    val displayPx = minOf(current.renderedWidthPx, containerMaxPx, hintPx).coerceAtLeast(1)
+                    Image(
+                        bitmap = current.bitmap.asImageBitmap(),
+                        contentDescription = alt.ifBlank { "SVG 图片" },
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier
+                            .width(with(displayDensity) { displayPx.toDp() })
+                            .clip(RoundedCornerShape(6.dp))
+                            // 点击进入全屏查看（可双指缩放 / 拖动），方便阅读密集图示
+                            .clickable { zoomVisible = true }
+                    )
+                }
+                if (captionText.isNotEmpty()) ImageCaption(captionText)
+            }
+            if (zoomVisible) {
+                ImageZoomDialog(
+                    bitmap = current.bitmap,
+                    description = alt.ifBlank { captionText }.ifBlank { "SVG 图片" },
+                    onDismiss = { zoomVisible = false }
+                )
+            }
+        }
+    }
+}
+
+/** 位图解码的异步结果。 */
+private sealed interface RasterRenderResult {
+    data class Success(val bitmap: android.graphics.Bitmap) : RasterRenderResult
+    data object Failure : RasterRenderResult
+}
+
+/**
+ * 已解码位图的进程内 LRU 缓存：按「内容哈希 + 字节数」索引，限制条目数与总像素（约 48MB），
+ * 与 SVG 的 [SvgRenderCache] 同策略；同一张内嵌位图在进出详情、重组时不再重复解码。
+ */
+private object RasterBitmapCache {
+    private const val MAX_ENTRIES = 8
+    private const val MAX_TOTAL_PIXELS = 12_000_000L
+
+    private data class Key(val hash: Int, val size: Int)
+
+    private val entries = LinkedHashMap<Key, RasterRenderResult.Success>(16, 0.75f, true)
+
+    private fun keyOf(bytes: ByteArray): Key = Key(bytes.contentHashCode(), bytes.size)
+
+    @Synchronized
+    fun get(bytes: ByteArray): RasterRenderResult.Success? = entries[keyOf(bytes)]
+
+    @Synchronized
+    fun put(bytes: ByteArray, value: RasterRenderResult.Success) {
+        entries[keyOf(bytes)] = value
+        val iterator = entries.entries.iterator()
+        while (iterator.hasNext()) {
+            val totalPixels = entries.values.sumOf { it.bitmap.width.toLong() * it.bitmap.height.toLong() }
+            if (entries.size <= MAX_ENTRIES && totalPixels <= MAX_TOTAL_PIXELS) break
+            iterator.next()
+            iterator.remove()
+        }
+    }
+}
+
+/**
+ * 把内嵌位图（PNG / JPEG / WebP / GIF 首帧 / BMP）解码成 ARGB_8888 位图，在 Default 调度器上调用。
+ * 先只读尺寸（inJustDecodeBounds），再按 2 的幂降采样（inSampleSize）使单边不超过
+ * [ImageDataSupport.MAX_RASTER_RENDER_SIDE]（2048px），避免大图整张解码导致 OOM；
+ * 数据损坏或编码不受支持时返回 [RasterRenderResult.Failure]，由 UI 显示兜底文案。
+ */
+private fun decodeRasterBitmap(bytes: ByteArray): RasterRenderResult {
+    return try {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        val width = bounds.outWidth
+        val height = bounds.outHeight
+        if (width <= 0 || height <= 0) {
+            RasterRenderResult.Failure
+        } else {
+            var sampleSize = 1
+            while (maxOf(width / sampleSize, height / sampleSize) > ImageDataSupport.MAX_RASTER_RENDER_SIDE) {
+                sampleSize *= 2
+            }
+            val options = android.graphics.BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+            }
+            val bitmap = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            if (bitmap == null) RasterRenderResult.Failure else RasterRenderResult.Success(bitmap)
+        }
+    } catch (_: Throwable) {
+        RasterRenderResult.Failure
+    }
+}
+
+/**
+ * 内嵌位图渲染：
+ * - 解码在后台线程进行并进入 [RasterBitmapCache]；命中缓存时同步出图（无闪烁）；
+ * - 展示尺寸：HTML `width` / `height` 属性优先（dp）；否则宽图（原始宽度 ≥ 200px）铺满可用宽度、
+ *   小图按原始 dp 尺寸不放大；再按屏幕高度 70% 上限等比收窄，超长图也能一屏看完；
+ * - GIF / WebP 在 API 28+ 用 AnimatedImageDrawable 播放动画（失败回退首帧位图）；
+ * - 点击进入全屏查看；解码失败显示「无法显示的图片」+ alt，不抛异常、不影响整篇预览。
+ */
+@Composable
+private fun MarkdownRasterImage(
+    mimeType: String,
+    bytes: ByteArray,
+    alt: String,
+    modifier: Modifier = Modifier,
+    caption: String = "",
+    widthHintDp: Int? = null,
+    heightHintDp: Int? = null
+) {
+    var result by remember(bytes) { mutableStateOf<RasterRenderResult?>(RasterBitmapCache.get(bytes)) }
+    LaunchedEffect(bytes) {
+        if (result == null) {
+            val decoded = withContext(Dispatchers.Default) { decodeRasterBitmap(bytes) }
+            if (decoded is RasterRenderResult.Success) RasterBitmapCache.put(bytes, decoded)
+            result = decoded
+        }
+    }
+    val captionText = remember(caption, alt) { imageCaptionText(caption, alt) }
+    when (val current = result) {
+        null -> ImageLoadingPlaceholder(modifier = modifier, height = 120.dp)
+        is RasterRenderResult.Failure -> ImageFailureText(
+            modifier = modifier,
+            message = if (alt.isNotBlank()) "无法显示的图片：$alt" else "无法显示的图片"
+        )
+        is RasterRenderResult.Success -> {
+            var zoomVisible by remember(current.bitmap) { mutableStateOf(false) }
+            val bitmap = current.bitmap
+            Column(modifier = modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    val displayDensity = LocalDensity.current
+                    val containerMaxPx = with(displayDensity) { maxWidth.toPx() }.roundToInt().coerceAtLeast(1)
+                    val naturalWidthPx = bitmap.width.coerceAtLeast(1)
+                    val preferredPx = if (widthHintDp != null) {
+                        with(displayDensity) { widthHintDp.dp.toPx() }.roundToInt().coerceIn(1, containerMaxPx)
+                    } else if (naturalWidthPx >= 200) {
+                        containerMaxPx
+                    } else {
+                        minOf(naturalWidthPx, containerMaxPx)
+                    }
+                    val screenLimitPx = with(displayDensity) { (LocalConfiguration.current.screenHeightDp * 0.7f).dp.toPx() }
+                    val hintHeightPx = heightHintDp?.let { with(displayDensity) { it.dp.toPx() } } ?: Float.MAX_VALUE
+                    val maxHeightPx = minOf(screenLimitPx, hintHeightPx)
+                    val aspect = bitmap.height.toFloat() / naturalWidthPx.toFloat()
+                    val heightLimitedPx = if (aspect > 0f) (maxHeightPx / aspect).roundToInt().coerceAtLeast(1) else preferredPx
+                    val displayPx = minOf(preferredPx, heightLimitedPx).coerceAtLeast(1)
+                    val displayWidthDp = with(displayDensity) { displayPx.toDp() }
+                    val displayHeightDp = displayWidthDp * aspect
+                    if (ImageDataSupport.isAnimatedCandidate(mimeType) && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        // API 28+：GIF / 动画 WebP 走 AnimatedImageDrawable；创建失败内部回退首帧位图
+                        MarkdownAnimatedImage(
+                            bytes = bytes,
+                            fallback = bitmap,
+                            widthDp = displayWidthDp,
+                            heightDp = displayHeightDp,
+                            description = alt.ifBlank { "图片" },
+                            modifier = Modifier.clickable { zoomVisible = true }
+                        )
+                    } else {
+                        Image(
+                            bitmap = bitmap.asImageBitmap(),
+                            contentDescription = alt.ifBlank { "图片" },
+                            contentScale = ContentScale.FillWidth,
+                            modifier = Modifier
+                                .width(displayWidthDp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { zoomVisible = true }
+                        )
+                    }
+                }
+                if (captionText.isNotEmpty()) ImageCaption(captionText)
+            }
+            if (zoomVisible) {
+                ImageZoomDialog(
+                    bitmap = current.bitmap,
+                    description = alt.ifBlank { captionText }.ifBlank { "图片" },
+                    onDismiss = { zoomVisible = false }
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 动图渲染（API 28+）：用 [android.graphics.ImageDecoder] 把 GIF / 动画 WebP 解码成
+ * [AnimatedImageDrawable]，交给 ImageView 播放；离开组合时 [onRelease] 停止动画省电。
+ * 解码失败或不是动画时回退首帧位图（[fallback]）。
+ */
+@Composable
+private fun MarkdownAnimatedImage(
+    bytes: ByteArray,
+    fallback: android.graphics.Bitmap,
+    widthDp: Dp,
+    heightDp: Dp,
+    description: String,
+    modifier: Modifier = Modifier
+) {
+    AndroidView(
+        factory = { context ->
+            android.widget.ImageView(context).apply {
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+                setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                contentDescription = description
+                val animated = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) createAnimatedDrawable(bytes) else null
+                if (animated != null) {
+                    setImageDrawable(animated)
+                    tag = animated
+                } else {
+                    setImageBitmap(fallback)
+                }
+            }
+        },
+        modifier = modifier.width(widthDp).height(heightDp).clip(RoundedCornerShape(6.dp)),
+        onRelease = { view ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                (view.tag as? android.graphics.drawable.AnimatedImageDrawable)?.stop()
+            }
+        }
+    )
+}
+
+/** API 28+：GIF / 动画 WebP → 循环播放的 AnimatedImageDrawable；失败或单帧图片返回 null。 */
+@RequiresApi(Build.VERSION_CODES.P)
+private fun createAnimatedDrawable(bytes: ByteArray): android.graphics.drawable.AnimatedImageDrawable? {
+    return try {
+        val source = android.graphics.ImageDecoder.createSource(ByteBuffer.wrap(bytes))
+        val drawable = android.graphics.ImageDecoder.decodeDrawable(source)
+        if (drawable is android.graphics.drawable.AnimatedImageDrawable) {
+            drawable.repeatCount = android.graphics.drawable.AnimatedImageDrawable.REPEAT_INFINITE
+            drawable.start()
+            drawable
+        } else {
+            null
+        }
+    } catch (_: Throwable) {
+        null
+    }
+}
+
+/** 图注文字：优先 Markdown title / HTML title，空则回退 alt；过长截断到 120 字（UI 再按 2 行省略）。 */
+private fun imageCaptionText(caption: String, alt: String): String =
+    caption.trim().ifBlank { alt.trim() }.take(120)
+
+@Composable
+private fun ImageCaption(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        textAlign = TextAlign.Center,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 5.dp)
+    )
+}
+
+@Composable
+private fun ImageLoadingPlaceholder(modifier: Modifier, height: Dp) {
+    Box(modifier = modifier.fillMaxWidth().height(height), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator(modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+    }
+}
+
+@Composable
+private fun ImageFailureText(modifier: Modifier, message: String) {
+    Text(
+        text = message,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = modifier.fillMaxWidth().padding(vertical = 8.dp)
+    )
+}
+
+/**
+ * 图片全屏查看（SVG 渲染结果与内嵌位图共用）：黑色背景、Fit 居中；
+ * - 双指缩放（1×–6×）+ 放大后拖动平移：transformable 增量 + [panZoomOffset]，每帧按 Fit 基准钳制
+ *   （[zoomPanLimit] / [clampZoomOffset]），不会把图片拖出边界；
+ * - 双击：以双击点为锚点 1× ↔ 2.5×（[focalZoomOffset]，锚点下方内容不动），220ms 动画过渡；
+ * - 外层 clipToBounds 防止放大后盖住其它内容；轻点、「✕」或返回键关闭。
+ */
+@Composable
+private fun ImageZoomDialog(
+    bitmap: android.graphics.Bitmap,
+    description: String,
+    onDismiss: () -> Unit
+) {
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        var scale by remember { mutableStateOf(1f) }
+        var offset by remember { mutableStateOf(Offset.Zero) }
+        var containerSize by remember { mutableStateOf(IntSize.Zero) }
+        var animJob by remember { mutableStateOf<Job?>(null) }
+        val scope = rememberCoroutineScope()
+        val imageWidth = bitmap.width.toFloat().coerceAtLeast(1f)
+        val imageHeight = bitmap.height.toFloat().coerceAtLeast(1f)
+
+        fun clampOffset(x: Float, y: Float, forScale: Float): Offset {
+            val limit = zoomPanLimit(
+                containerWidth = containerSize.width.toFloat(),
+                containerHeight = containerSize.height.toFloat(),
+                imageWidth = imageWidth,
+                imageHeight = imageHeight,
+                scale = forScale
             )
+            val clamped = clampZoomOffset(x, y, limit)
+            return Offset(clamped.x, clamped.y)
+        }
+
+        val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+            animJob?.cancel()
+            val newScale = (scale * zoomChange).coerceIn(1f, 6f)
+            val next = panZoomOffset(offset.x, offset.y, panChange.x, panChange.y, scale, newScale)
+            val clamped = clampOffset(next.x, next.y, newScale)
+            scale = newScale
+            offset = if (newScale <= 1f) Offset.Zero else clamped
+        }
+
+        // 容器尺寸变化（旋转 / 分屏）时重新钳制，避免放大后的偏移越界
+        LaunchedEffect(containerSize) {
+            offset = if (scale > 1f) clampOffset(offset.x, offset.y, scale) else Offset.Zero
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.94f))
+                .onSizeChanged { containerSize = it }
+                .clipToBounds()
+                .transformable(state = transformState)
+        ) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = description,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    }
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onDoubleTap = { tap ->
+                                animJob?.cancel()
+                                val targetScale = if (scale > 1.05f) 1f else 2.5f
+                                val targetOffset: Offset = if (targetScale <= 1f) {
+                                    Offset.Zero
+                                } else {
+                                    // 以双击点（相对容器中心的坐标）为锚点缩放
+                                    val pivotX = tap.x - containerSize.width / 2f
+                                    val pivotY = tap.y - containerSize.height / 2f
+                                    val next = focalZoomOffset(offset.x, offset.y, pivotX, pivotY, scale, targetScale)
+                                    clampOffset(next.x, next.y, targetScale)
+                                }
+                                val startScale = scale
+                                val startOffset = offset
+                                animJob = scope.launch {
+                                    animate(
+                                        initialValue = 0f,
+                                        targetValue = 1f,
+                                        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing)
+                                    ) { fraction, _ ->
+                                        scale = startScale + (targetScale - startScale) * fraction
+                                        offset = Offset(
+                                            startOffset.x + (targetOffset.x - startOffset.x) * fraction,
+                                            startOffset.y + (targetOffset.y - startOffset.y) * fraction
+                                        )
+                                    }
+                                }
+                            },
+                            onTap = { onDismiss() }
+                        )
+                    }
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(12.dp)
+                    .size(40.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable(onClick = onDismiss),
+                contentAlignment = Alignment.Center
+            ) {
+                Text("✕", color = Color.White, fontSize = 18.sp)
+            }
         }
     }
 }
@@ -1351,24 +1816,48 @@ internal object MarkdownParser {
                 index = displayMath.second
                 continue
             }
-            // 内联 SVG 图片：`![alt](data:image/svg+xml,...)` 独占整行（合并自用户的图片渲染实现）
-            val svgImageMatch = SvgSupport.SvgImageLinePattern.matchEntire(line.text)
-            if (svgImageMatch != null) {
-                val altRange = svgImageMatch.groups[1]?.range
-                // 修复：旧实现对 alt 用 asSourceText(altRange.first)，会把 "](data:…)" 一起截进来；
-                // 这里只取 alt 捕获组本身的范围。
-                val alt = if (altRange != null && altRange.first <= altRange.last) {
-                    line.sliceAsSourceText(altRange.first, altRange.last + 1)
-                } else {
-                    SourceText("", IntArray(0))
+            // 独占一行的内嵌图片：`![alt](data:image/…)`、`<img src="data:image/…">`、`![alt](https://…)`
+            // SVG data URI 走矢量渲染；PNG / JPEG / WebP / GIF / BMP data URI 走位图渲染；http(s) 显示为图片链接卡片。
+            val parsedImage = ImageDataSupport.parseImageBlockLine(line.text)
+            when (parsedImage) {
+                is ImageDataSupport.ParsedImage.Svg -> {
+                    blocks += MarkdownBlock.InlineSvg(
+                        svg = parsedImage.svg,
+                        alt = locateAltSourceText(line, parsedImage.alt, altSearchStart(line.text)),
+                        startOffset = line.startOffset,
+                        caption = parsedImage.title,
+                        widthHintDp = parsedImage.widthDp,
+                        heightHintDp = parsedImage.heightDp
+                    )
+                    index++
+                    continue
                 }
-                when (val result = SvgSupport.parseSvgImageUri(svgImageMatch.groupValues[2], alt.text)) {
-                    is SvgParseResult.Success -> blocks += MarkdownBlock.InlineSvg(result.svg, alt, line.startOffset)
-                    // 校验失败（超限 / 缺根元素 / 含 script / 编码损坏）按普通段落展示原文，便于用户修正
-                    is SvgParseResult.Invalid -> blocks += MarkdownBlock.Paragraph(line.asSourceText())
+                is ImageDataSupport.ParsedImage.Raster -> {
+                    blocks += MarkdownBlock.RasterImage(
+                        mimeType = parsedImage.mimeType,
+                        bytes = parsedImage.bytes,
+                        alt = locateAltSourceText(line, parsedImage.alt, altSearchStart(line.text)),
+                        startOffset = line.startOffset,
+                        caption = parsedImage.title,
+                        widthHintDp = parsedImage.widthDp,
+                        heightHintDp = parsedImage.heightDp
+                    )
+                    index++
+                    continue
                 }
-                index++
-                continue
+                is ImageDataSupport.ParsedImage.Remote -> {
+                    // 远程图片卡片：alt 为空时用 title 充当卡片标题
+                    blocks += MarkdownBlock.Image(parsedImage.alt.ifBlank { parsedImage.title }, parsedImage.url, line.startOffset)
+                    index++
+                    continue
+                }
+                is ImageDataSupport.ParsedImage.Invalid -> {
+                    // 校验失败（超限 / 编码损坏 / 不支持的格式 / SVG 缺根元素）：按普通段落展示原文，便于用户修正
+                    blocks += MarkdownBlock.Paragraph(line.asSourceText())
+                    index++
+                    continue
+                }
+                ImageDataSupport.ParsedImage.None -> Unit
             }
             // 原文粘贴的 `<svg>…</svg>` 块；未闭合时不打断段落逻辑（按普通段落处理）
             if (SvgSupport.RawSvgStartPattern.containsMatchIn(line.text)) {
@@ -1614,8 +2103,9 @@ private fun startsSpecialBlock(lines: List<SourceLine>, index: Int): Boolean {
     return isFence(text) ||
         MathNotation.isDisplayMathStart(text.trim()) ||
         parseStandaloneImageLine(text) != null ||
-        // SVG 图片行与 `<svg` 起始行都打断段落收集；未闭合的 svg 块在主循环里按单行段落回退
-        SvgSupport.SvgImageLinePattern.matches(text) ||
+        // 图片行（SVG / 位图 data URI / <img> 标签）与 `<svg` 起始行都打断段落收集；
+        // 未闭合的 svg 块、校验失败的图片行在主循环里按单行段落回退
+        ImageDataSupport.looksLikeImageBlockLine(text) ||
         SvgSupport.RawSvgStartPattern.containsMatchIn(text) ||
         MarkdownHeadingPattern.matches(text) ||
         MarkdownDividerPattern.matches(text) ||
@@ -1785,28 +2275,69 @@ private fun parseMarkdownInline(
                     }
                 }
             }
-            // 行内图片 ![alt](url)：按链接展示替代文字（空 alt 显示「图片」），点击打开原图地址
+            // 行内图片 ![alt](url)：
+            // - http(s) 图片按链接展示替代文字（空 alt 显示「图片」），点击打开原图地址；
+            // - data:image/… 内嵌图片只有独占整行时才会真正渲染（块级），行内时只显示 alt 文字，
+            //   既不露出 base64 / data URI 原文，也不生成点不开的链接。
             if (current == '!') {
                 val imageLink = MarkdownImagePattern.matchAt(value, cursor)
                 if (imageLink != null && imageLink.range.last < endExclusive) {
                     val altRange = imageLink.groups[1]?.range
                     val url = imageLink.groupValues[2]
-                    val displayStart = builder.length
-                    builder.pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
-                    if (altRange != null && altRange.first <= altRange.last) {
-                        appendRange(altRange.first, altRange.last + 1)
-                    } else {
-                        builder.append("图片")
-                        sourceOffsets += source.sourceOffsetAt(cursor)
+                    val altStart = altRange?.first ?: 0
+                    val altEnd = (altRange?.last ?: -1) + 1
+                    val appendAlt: () -> Unit = {
+                        if (altRange != null && altStart <= altRange.last) {
+                            appendRange(altStart, altEnd)
+                        } else {
+                            builder.append("图片")
+                            sourceOffsets += source.sourceOffsetAt(cursor)
+                        }
                     }
-                    builder.pop()
-                    links += InlineLink(displayStart, builder.length, url)
+                    if (url.startsWith("data:", ignoreCase = true)) {
+                        // 行内 data 图片：只显示 alt 文字
+                        appendAlt()
+                    } else {
+                        val displayStart = builder.length
+                        builder.pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                        appendAlt()
+                        builder.pop()
+                        links += InlineLink(displayStart, builder.length, url)
+                    }
                     cursor = imageLink.range.last + 1
                     continue
                 }
             }
-            // 尖括号：<u>下划线</u> 与 <https://…> 自动链接（其它 < 原样输出）
+            // 尖括号：<img> 行内标签、<u>下划线</u> 与 <https://…> 自动链接（其它 < 原样输出）
             if (current == '<' && cursor + 1 < endExclusive) {
+                // 行内 HTML <img …>：只展示 alt（空则「图片」），src 为 http(s) 时可点击打开；
+                // data URI 图片只有独占整行才渲染成图片（块级），行内不展开 base64。
+                if (value.startsWith("<img", cursor, ignoreCase = true)) {
+                    val afterName = cursor + 4
+                    val nextChar = if (afterName < endExclusive) value[afterName] else '\u0000'
+                    if (nextChar == '\u0000' || nextChar.isWhitespace() || nextChar == '>' || nextChar == '/') {
+                        val close = value.indexOf('>', afterName)
+                        if (close in afterName until endExclusive) {
+                            val attributes = ImageDataSupport.parseHtmlAttributes(value.substring(afterName, close))
+                            val label = attributes["alt"].orEmpty().ifBlank { "图片" }
+                            val src = attributes["src"]?.trim().orEmpty()
+                            val isRemote = src.startsWith("http://", ignoreCase = true) || src.startsWith("https://", ignoreCase = true)
+                            if (isRemote) {
+                                val displayStart = builder.length
+                                builder.pushStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline))
+                                builder.append(label)
+                                repeat(label.length) { sourceOffsets += source.sourceOffsetAt(cursor) }
+                                builder.pop()
+                                links += InlineLink(displayStart, builder.length, src)
+                            } else {
+                                builder.append(label)
+                                repeat(label.length) { sourceOffsets += source.sourceOffsetAt(cursor) }
+                            }
+                            cursor = close + 1
+                            continue
+                        }
+                    }
+                }
                 if (value.startsWith("<u>", cursor)) {
                     val closeIndex = findUnderlineClose(value, cursor + 3, endExclusive)
                     if (closeIndex > 0) {
@@ -2044,8 +2575,9 @@ internal fun blockSearchSegments(block: MarkdownBlock): List<SourceText> = when 
     // 不是字符串；返回空段落后整块不产生命中，也不影响其它块的搜索计数。
     is MarkdownBlock.Math -> emptyList()
     is MarkdownBlock.Image -> emptyList()
-    // SVG 块只把 alt 段作为搜索展示文本，SVG 原文不进入搜索索引
+    // SVG / 位图块只把 alt 段作为搜索展示文本，图片数据本身不进入搜索索引
     is MarkdownBlock.InlineSvg -> listOf(block.alt)
+    is MarkdownBlock.RasterImage -> listOf(block.alt)
     is MarkdownBlock.Table -> {
         val columnCount = block.header.size.coerceAtLeast(1)
         block.header + block.rows.map { row ->
@@ -2177,7 +2709,7 @@ fun linkifyPlainText(text: String, linkColor: Color): AnnotatedString = buildAnn
 }
 
 fun markdownToPlainText(markdown: String): String = SvgSupport.linearizeSvgImageLinesForPreview(
-    MathNotation.linearizeDisplayMathForPreview(markdown)
+    ImageDataSupport.linearizeDataImageLinesForPreview(MathNotation.linearizeDisplayMathForPreview(markdown))
 )
     .lineSequence()
     .joinToString(" ") { line ->
@@ -2196,7 +2728,9 @@ fun markdownToListPreview(markdown: String): String {
     // 独立公式（$$…$$、\[…\]、```math）先线性化成 Unicode 文本，再逐行做行内清洗；
     // 行内公式仍由行内解析器按 Unicode 线性化结果输出。公式块不参与列表摘要的表格 / 列表识别。
     // SVG data URI 图片行替换为 alt 文字，避免摘要里露出长串 base64 / 百分号编码
-    val prepared = SvgSupport.linearizeSvgImageLinesForPreview(MathNotation.linearizeDisplayMathForPreview(markdown))
+    val prepared = SvgSupport.linearizeSvgImageLinesForPreview(
+        ImageDataSupport.linearizeDataImageLinesForPreview(MathNotation.linearizeDisplayMathForPreview(markdown))
+    )
     return buildListPreview(prepared) { line ->
         if (isMarkdownTableSeparatorLine(line)) {
             // 表格分隔行（|---|---|、|:--:|--:|）只是语法标记，摘要里整行剔除。

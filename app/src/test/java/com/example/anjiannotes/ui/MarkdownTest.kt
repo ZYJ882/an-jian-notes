@@ -430,4 +430,93 @@ class MarkdownTest {
 
         assertEquals(1, index.totalMatches)
     }
+
+    // —— 图片渲染增强（v2.27.0）：内嵌位图 data URI 与 HTML <img> ——
+
+    private val onePixelPngBase64 =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+    @Test
+    fun parser_rasterDataImageLine_becomesRasterImageBlock() {
+        val doc = MarkdownParser.parse("前文\n\n![架构图](data:image/png;base64,$onePixelPngBase64)\n\n后文")
+        val image = doc.blocks.filterIsInstance<MarkdownBlock.RasterImage>().single()
+
+        assertEquals("image/png", image.mimeType)
+        assertEquals("架构图", image.alt.text)
+        assertTrue(image.bytes.isNotEmpty())
+        assertEquals(3, doc.blocks.size)
+    }
+
+    @Test
+    fun parser_htmlImgTag_withDataOrRemoteSource_isRecognized() {
+        val raster = MarkdownParser.parse("<img src=\"data:image/png;base64,$onePixelPngBase64\" alt=\"位图节点\">").blocks
+            .filterIsInstance<MarkdownBlock.RasterImage>().single()
+        assertEquals("位图节点", raster.alt.text)
+
+        val remote = MarkdownParser.parse("<img src=\"https://example.com/a.png\" alt=\"远程图\">").blocks
+            .filterIsInstance<MarkdownBlock.Image>().single()
+        assertEquals("https://example.com/a.png", remote.url)
+        assertEquals("远程图", remote.alt)
+    }
+
+    @Test
+    fun parser_invalidRasterImageLine_fallsBackToParagraph() {
+        val doc = MarkdownParser.parse("![坏图](data:image/png;base64,@@@)")
+
+        assertEquals(1, doc.blocks.size)
+        assertTrue(doc.blocks[0] is MarkdownBlock.Paragraph)
+    }
+
+    @Test
+    fun inlineDataImage_showsAltTextInsteadOfBase64() {
+        val line = "图示：![示意图](data:image/png;base64,$onePixelPngBase64) 完"
+
+        val text = markdownInlineDisplayText(line)
+
+        assertTrue(text, text.contains("示意图"))
+        assertTrue(text, !text.contains("base64"))
+        assertEquals("图片", markdownInlineDisplayText("![](data:image/png;base64,$onePixelPngBase64)"))
+    }
+
+    @Test
+    fun listPreview_stripsRasterDataImageToAlt() {
+        val preview = markdownToListPreview("![架构图](data:image/png;base64,$onePixelPngBase64)")
+
+        assertEquals("架构图", preview)
+    }
+
+    @Test
+    fun searchSegments_rasterImage_contributesAltOnly() {
+        val doc = MarkdownParser.parse("![关键图示](data:image/png;base64,$onePixelPngBase64)")
+        val block = doc.blocks[0] as MarkdownBlock.RasterImage
+
+        assertEquals(listOf("关键图示"), blockSearchSegments(block).map { it.text })
+        assertEquals(1, computeMarkdownSearchIndex(listOf(block), "关键图示", 0).totalMatches)
+        assertEquals(0, computeMarkdownSearchIndex(listOf(block), "PNG", 0).totalMatches)
+    }
+
+    // —— 图片渲染再增强（v2.28.0）：图注 / 尺寸属性 / 行内 <img> ——
+
+    @Test
+    fun parser_capturesImageTitleAndHtmlDimensionHints() {
+        val raster = MarkdownParser.parse("![架构图](data:image/png;base64,$onePixelPngBase64 \"整体架构\")").blocks
+            .filterIsInstance<MarkdownBlock.RasterImage>().single()
+        assertEquals("架构图", raster.alt.text)
+        assertEquals("整体架构", raster.caption)
+
+        val svgImage = MarkdownParser.parse(
+            "<img src=\"data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3C%2Fsvg%3E\" " +
+                "alt=\"矢量图\" title=\"矢量说明\" width=\"300\" height=\"180\">"
+        ).blocks.filterIsInstance<MarkdownBlock.InlineSvg>().single()
+        assertEquals("矢量说明", svgImage.caption)
+        assertEquals(300, svgImage.widthHintDp)
+        assertEquals(180, svgImage.heightHintDp)
+    }
+
+    @Test
+    fun inlineHtmlImgTag_showsAltInsteadOfRawTag() {
+        assertEquals("流程说明", markdownInlineDisplayText("前文 <img src=\"https://example.com/a.png\" alt=\"流程说明\"> 后文"))
+        assertEquals("图片", markdownInlineDisplayText("<img src=\"data:image/png;base64,$onePixelPngBase64\" alt=\"\">"))
+        assertEquals("文字 <img 不完整", markdownInlineDisplayText("文字 <img 不完整"))
+    }
 }
